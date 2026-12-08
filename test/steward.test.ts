@@ -306,3 +306,47 @@ test("W5-20 verb phrases: a lease opened by 'lease open' and closed by 'lease en
   assert.equal((w.db.prepare("SELECT COUNT(*) AS n FROM steward_pending WHERE kind = 'row'").get() as { n: number }).n, 0, "close verbs need no row");
   assert.equal(parseRegistry(JSON.stringify({ ...w.reg, close_verbs: ["Lease End"] }), [w.roots], "lead1").ok, false);
 });
+
+test("W5-21 reconcile: an open item whose close line was read before the close verb was known is closed when the verbs change", async () => {
+  const L = "req-0200-abababab";
+  const w = stewardWorld();
+  appendFileSync(w.log, line(T0, L, "ask", "lease 30 min") + line(T0 + MIN, L, "lease", `open ${L} until x`) + line(T0 + 6 * MIN, L, "lease", `end ${L} result=success`));
+  await w.s.tick(w.api, T0 + 7 * MIN);             // registry without close_verbs: the lease end is not understood
+  assert.equal((w.db.prepare("SELECT COUNT(*) AS n FROM steward_pending WHERE kind = 'open'").get() as { n: number }).n, 1);
+  writeFileSync(w.regPath, JSON.stringify({ ...w.reg, open_verbs: ["ask", "lease open"], close_verbs: ["lease end", "op end"] }));
+  await w.s.tick(w.api, T0 + 8 * MIN);
+  assert.equal((w.db.prepare("SELECT COUNT(*) AS n FROM steward_pending WHERE kind = 'open'").get() as { n: number }).n, 0);
+  await w.s.tick(w.api, T0 + 20 * MIN);
+  assert.equal(sentTo(w.api, /no armed expectation/), 1, "the one wake sent before the fix; none after");
+});
+
+test("W5-22 reconcile on a daemon restart: stale open items with a terminal line in the log tail are closed", async () => {
+  const L = "req-0300-cdcdcdcd";
+  const w = stewardWorld();
+  writeFileSync(w.regPath, JSON.stringify({ ...w.reg, close_verbs: ["lease end"] }));
+  appendFileSync(w.log, line(T0, L, "lease", `end ${L} result=success`));
+  await w.s.tick(w.api, T0 + MIN);
+  const key = (w.db.prepare("SELECT key FROM steward_log").get() as { key: string }).key;
+  w.db.prepare("INSERT INTO steward_pending (key, req, kind, line_ms, evidence, subject) VALUES (?, ?, 'open', ?, '[]', 'lease')").run(key, L, T0 - MIN);
+  w.db.prepare("UPDATE steward_log SET rec_boot = 'an-older-boot'").run();
+  await w.s.tick(w.api, T0 + 2 * MIN);
+  assert.equal((w.db.prepare("SELECT COUNT(*) AS n FROM steward_pending WHERE kind = 'open'").get() as { n: number }).n, 0);
+});
+
+test("W5-23 an expectation that names the id watches it in any state (met, exhausted), not only armed", async () => {
+  const w = stewardWorld();
+  appendFileSync(w.log, line(T0, REQ1, "ask", "job deploy 1a2b3c4d"));
+  w.db.prepare(`INSERT INTO expectations (id, name, owner, root, check_json, state_json, deadline_ms, retry_window_ms, retries, on_met, notify_owner, status, created_ms, updated_ms)
+    VALUES ('exp_m', 'deploy-end', 'lead1', 'lead1', ?, '{}', ?, 60000, 2, 'wake', 0, 'met', ?, ?)`).run(JSON.stringify({ type: "log_line", path: w.log, contains: `${REQ1} end` }), T0 + 3_600_000, T0, T0);
+  await w.s.tick(w.api, T0 + 6 * MIN);
+  assert.equal(sentTo(w.api, /no armed expectation/), 0);
+});
+
+test("W5-24 pending items older than 4 h are dropped, not chased", async () => {
+  const w = stewardWorld();
+  appendFileSync(w.log, line(T0, REQ1, "ask", "job deploy 1a2b3c4d"));
+  await w.s.tick(w.api, T0 + MIN);
+  assert.equal((w.db.prepare("SELECT COUNT(*) AS n FROM steward_pending").get() as { n: number }).n, 1);
+  await w.s.tick(w.api, T0 + 4 * 3_600_000 + MIN);
+  assert.equal((w.db.prepare("SELECT COUNT(*) AS n FROM steward_pending").get() as { n: number }).n, 0);
+});

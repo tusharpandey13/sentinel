@@ -23,6 +23,8 @@ export const CHUNK = 256 * 1024;          // log bytes per registry per tick
 export const PROBES_MAX = 5;              // output-file tail reads per registry per tick
 export const PENDING_MAX = 200;           // tracked results/open requests per registry
 export const LIST_MAX = 5;                // ids named in one aggregated wake or notice
+export const RECONCILE_MAX = 2 * 1024 * 1024; // log tail re-read when the verbs change or the daemon restarts
+export const PENDING_TTL = 4 * 3_600_000;  // a pending item older than this is dropped, not chased
 const MIN = 60_000;
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -157,7 +159,31 @@ CREATE TABLE IF NOT EXISTS steward_pending (key TEXT NOT NULL, req TEXT NOT NULL
 CREATE TABLE IF NOT EXISTS steward_fail (key TEXT NOT NULL, req TEXT NOT NULL, fkey TEXT NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY (key, req));
 `;
 
-export function ensureStewardSchema(db: DatabaseSync) { db.exec(STEWARD_SCHEMA); }
+export function ensureStewardSchema(db: DatabaseSync) {
+  db.exec(STEWARD_SCHEMA);
+  // 0.3.0 installs had steward_log without the reconcile columns
+  const cols = new Set((db.prepare("PRAGMA table_info(steward_log)").all() as Array<{ name: string }>).map((x) => x.name));
+  if (!cols.has("verbs_sig")) db.exec("ALTER TABLE steward_log ADD COLUMN verbs_sig TEXT");
+  if (!cols.has("rec_boot")) db.exec("ALTER TABLE steward_log ADD COLUMN rec_boot TEXT");
+}
+
+/** Ids whose result or close line is in the last RECONCILE_MAX bytes of the log (two 1 MB reads at most). */
+async function terminalIds(c: StewardCtx, reg: Registry): Promise<Set<string> | null> {
+  const st = await c.reader.probe({ path: reg.log, roots: c.roots });
+  if (!st.ok) return null;
+  const ids = new Set<string>();
+  let start = Math.max(0, st.size - RECONCILE_MAX);  // a partial first line simply fails to parse
+  for (let i = 0; i < 2 && start < st.size; i++) {
+    const r = await c.reader.probe({ path: reg.log, roots: c.roots, start, len: 1024 * 1024, cut: true });
+    if (!r.ok || !r.cut) break;
+    for (const raw of (r.text ?? "").split("\n")) {
+      const l = parseLogLine(raw);
+      if (l && (hasVerb(l, reg.result_verbs) || hasVerb(l, reg.close_verbs))) ids.add(l.req);
+    }
+    start = (r.start ?? start) + r.cut;
+  }
+  return ids;
+}
 
 const list = (reqs: string[]) => reqs.slice(0, LIST_MAX).join(", ") + (reqs.length > LIST_MAX ? ` and ${reqs.length - LIST_MAX} more` : "");
 const resumeHint = (resume: string, id: string) => (resume ? ` If your steward's hooks are gone (restart, /clear), run \`${resume} ${id}\` first.` : "");
@@ -226,6 +252,24 @@ async function oneRegistry(c: StewardCtx, e: StewardEntry, now: number, out: Rec
     if (c.enqueueWake(`steward:resume:${key}:${c.boot}:${c.closedMs(reg.lead_agent)}`, reg.lead_agent, `${s.resume} ${reg.id}`, "resume", 0)) out.resumes++;
   }
 
+  // reconcile: when the verbs change (a pending item may have ended under a verb we did not know) or the daemon
+  // restarted, close open items whose result or close line is already in the log tail
+  const sig = hash(JSON.stringify([reg.result_verbs, reg.close_verbs, reg.open_verbs]));
+  const prev = c.db.prepare("SELECT verbs_sig, rec_boot FROM steward_log WHERE key = ?").get(key) as { verbs_sig: string | null; rec_boot: string | null } | undefined;
+  if (prev && (prev.verbs_sig !== sig || prev.rec_boot !== c.boot)) {
+    const done = await terminalIds(c, reg);
+    if (done) {
+      tx(c.db, () => {
+        let closed = 0;
+        for (const o of c.db.prepare("SELECT req FROM steward_pending WHERE key = ? AND kind = 'open'").all(key) as Array<{ req: string }>) {
+          if (done.has(o.req)) closed += Number(c.db.prepare("DELETE FROM steward_pending WHERE key = ? AND req = ? AND kind = 'open'").run(key, o.req).changes);
+        }
+        c.db.prepare("UPDATE steward_log SET verbs_sig = ?, rec_boot = ? WHERE key = ?").run(sig, c.boot, key);
+        if (closed) c.audit({ event: "steward.reconciled", registry: p.path, closed });
+      });
+    }
+  }
+
   // read one bounded chunk of new log lines (byte offsets from the worker; giant lines skipped)
   tx(c.db, () => {
     c.db.prepare("DELETE FROM steward_pending WHERE key IN (SELECT key FROM steward_log WHERE regpath = ? AND key != ?)").run(regpath, key);
@@ -286,8 +330,9 @@ async function oneRegistry(c: StewardCtx, e: StewardEntry, now: number, out: Rec
     c.db.prepare(`INSERT INTO steward_log (key, regpath, offset, ino, change_first_ms, change_last_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(key) DO UPDATE SET offset = excluded.offset, ino = excluded.ino, change_first_ms = excluded.change_first_ms,
       change_last_ms = excluded.change_last_ms, updated_ms = excluded.updated_ms`).run(key, regpath, offset, r.ok ? r.ino : (row?.ino ?? null), first, last, now);
+    if (!prev) c.db.prepare("UPDATE steward_log SET verbs_sig = ?, rec_boot = ? WHERE key = ?").run(sig, c.boot, key);
     c.db.prepare("DELETE FROM steward_fail WHERE ms < ?").run(now - 7 * DAY);
-    c.db.prepare("DELETE FROM steward_pending WHERE key = ? AND line_ms < ?").run(key, now - DAY);
+    c.db.prepare("DELETE FROM steward_pending WHERE key = ? AND line_ms < ?").run(key, now - PENDING_TTL);
   });
   if (overflow && c.notifyOwner(`steward:overflow:${key}:${hourB}`, reg.lead_agent, 2, "Sentinel: steward backlog full",
     `Sentinel: incident ${reg.id}: over ${PENDING_MAX} results or requests pending; newer ones are not tracked`,
@@ -341,12 +386,12 @@ async function oneRegistry(c: StewardCtx, e: StewardEntry, now: number, out: Rec
       `Incident ${reg.id}: a state change at ${iso(first)} is newer than the runbook's last verification (${reg.runbook_verified_ms ? iso(reg.runbook_verified_ms) : "never"}).`)) out.ownerNotices++;
   }
 
-  // 6. open requests that no armed expectation of the lead names (as a whole token)
+  // 6. open requests that no expectation of the lead (any state, last 24 h) names as a whole token
   const opens = c.db.prepare("SELECT req, line_ms FROM steward_pending WHERE key = ? AND kind = 'open' AND line_ms <= ? ORDER BY line_ms LIMIT ?")
     .all(key, now - s.watchdogMin * MIN, PENDING_MAX) as Array<{ req: string; line_ms: number }>;
   if (opens.length) {
     const named = new Set<string>();
-    for (const a of c.db.prepare("SELECT check_json, fail_json FROM expectations WHERE owner = ? AND status = 'armed'").all(reg.lead_agent) as Array<{ check_json: string; fail_json: string | null }>) {
+    for (const a of c.db.prepare("SELECT check_json, fail_json FROM expectations WHERE owner = ? AND updated_ms > ? ORDER BY updated_ms DESC LIMIT 500").all(reg.lead_agent, now - DAY) as Array<{ check_json: string; fail_json: string | null }>) {
       for (const j of [a.check_json, a.fail_json]) {
         try { const ck = j ? JSON.parse(j) : null; for (const k of ["contains", "line_prefix"]) if (typeof ck?.[k] === "string") for (const t of tokens(ck[k])) named.add(t); } catch { /* not JSON */ }
       }
