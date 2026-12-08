@@ -1,0 +1,146 @@
+// Settings: defaults and clamping in plain TS (unit-testable); index.server.ts registers a zod schema that mirrors it.
+// Defaults are the safe install defaults: no respawn, Sentinel never
+// reopens a closed agent, at most 3 reopens an hour, none while daemon memory is high or right after a restart.
+
+export interface Settings {
+  enabled: boolean;
+  tickSeconds: number;
+  /** Paths that file checks may read, besides <plugin-data>/sentinel/shared. */
+  allowedRoots: string[];
+  defaultRetries: number;
+  /** Cap on wakes per (root agent lineage, expectation name); re-arming never resets it. */
+  maxRetries: number;
+  retryWindowMinutes: number;
+  maxExpectationsPerAgent: number;
+  maxArmedTotal: number;
+  /** Start a fresh agent when the owner is confirmed gone (never when archived or closed). Off by default. */
+  respawn: boolean;
+  maxRespawnsPerDay: number;
+  /** Wakes that reopen a closed or errored session, plus respawns, box-wide. */
+  maxReopensPerHour: number;
+  /** No reopen or respawn for this long after a daemon restart. */
+  reopenHoldMinutes: number;
+  /** No reopen or respawn while the daemon cgroup's working set is at or above this share of memory.max. */
+  memoryGuardPercent: number;
+  permissionNotifyMinutes: number;
+  permissionRepeatMinutes: number;
+  permissionMaxLevel: number;
+  wakeOnError: boolean;
+  wakeOnFailedTurn: boolean;
+  wakeOnBackgroundLoss: boolean;
+  watchBackgroundAgents: boolean;
+  /** An agent with label <optOutLabel>=off is never woken, and its permissions are not reported. */
+  optOutLabel: string;
+  /** Owner-facing agent (for example your own chat with the agents) whose timeline also gets a fixed-template line. Never prompted. */
+  ownerDeskAgentId: string;
+  deskFromLevel: number;
+  ntfyFromLevel: number;
+  maxWakesPerAgentPerHour: number;
+  maxExpectationWakesPerHour: number;
+  /** Fairness: wakes per lineage root per hour (the global caps are only ceilings). */
+  maxWakesPerRootPerHour: number;
+  maxWatchdogWakesPerHour: number;
+  /** Push budgets (ntfy, desk). Approvals have their own budget and go first; local channels are never limited. */
+  maxApprovalPushPerHour: number;
+  maxOtherPushPerHour: number;
+  maxOwnerPushPerHour: number;
+  maxPushPerSourcePerHour: number;
+  maxActionsPerTick: number;
+  deferMaxMinutes: number;
+  selfConnect: boolean;
+  /** Inject the expect tools into claude/codex sessions (the only work on the agent-open path). */
+  injectTools: boolean;
+}
+
+export const DEFAULTS: Settings = {
+  enabled: true,
+  tickSeconds: 60,
+  allowedRoots: [],
+  defaultRetries: 2,
+  maxRetries: 5,
+  retryWindowMinutes: 30,
+  maxExpectationsPerAgent: 20,
+  maxArmedTotal: 300,
+  respawn: false,
+  maxRespawnsPerDay: 3,
+  maxReopensPerHour: 3,
+  reopenHoldMinutes: 10,
+  memoryGuardPercent: 80,
+  permissionNotifyMinutes: 10,
+  permissionRepeatMinutes: 30,
+  permissionMaxLevel: 4,
+  wakeOnError: true,
+  wakeOnFailedTurn: true,
+  wakeOnBackgroundLoss: true,
+  watchBackgroundAgents: true,
+  optOutLabel: "sentinel",
+  ownerDeskAgentId: "",
+  deskFromLevel: 2,
+  ntfyFromLevel: 1,
+  maxWakesPerAgentPerHour: 3,
+  maxExpectationWakesPerHour: 20,
+  maxWakesPerRootPerHour: 3,
+  maxWatchdogWakesPerHour: 6,
+  maxApprovalPushPerHour: 12,
+  maxOtherPushPerHour: 6,
+  maxOwnerPushPerHour: 6,
+  maxPushPerSourcePerHour: 2,
+  maxActionsPerTick: 5,
+  deferMaxMinutes: 120,
+  selfConnect: true,
+  injectTools: true,
+};
+
+const clamp = (v: unknown, lo: number, hi: number, d: number) => {
+  const n = typeof v === "number" && Number.isFinite(v) ? Math.round(v) : d;
+  return Math.min(hi, Math.max(lo, n));
+};
+const bool = (v: unknown, d: boolean) => (typeof v === "boolean" ? v : d);
+
+/** Any input (partial, junk, wrong types) -> a complete, bounded Settings. */
+export function normalizeSettings(raw: unknown): Settings {
+  const r = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const D = DEFAULTS;
+  const roots = Array.isArray(r.allowedRoots) ? r.allowedRoots.filter((x): x is string => typeof x === "string" && x.startsWith("/") && x.length > 1 && x.length < 512 && !x.includes("\0")).slice(0, 16) : D.allowedRoots;
+  const label = typeof r.optOutLabel === "string" && /^[A-Za-z0-9._/-]{1,64}$/.test(r.optOutLabel) ? r.optOutLabel : D.optOutLabel;
+  const desk = typeof r.ownerDeskAgentId === "string" && /^[A-Za-z0-9_-]{0,64}$/.test(r.ownerDeskAgentId) ? r.ownerDeskAgentId : D.ownerDeskAgentId;
+  const maxRetries = clamp(r.maxRetries, 0, 10, D.maxRetries);
+  return {
+    enabled: bool(r.enabled, D.enabled),
+    tickSeconds: clamp(r.tickSeconds, 15, 600, D.tickSeconds),
+    allowedRoots: roots,
+    defaultRetries: Math.min(maxRetries, clamp(r.defaultRetries, 0, 10, D.defaultRetries)),
+    maxRetries,
+    retryWindowMinutes: clamp(r.retryWindowMinutes, 1, 24 * 60, D.retryWindowMinutes),
+    maxExpectationsPerAgent: clamp(r.maxExpectationsPerAgent, 1, 100, D.maxExpectationsPerAgent),
+    maxArmedTotal: clamp(r.maxArmedTotal, 1, 300, D.maxArmedTotal),
+    respawn: bool(r.respawn, D.respawn),
+    maxRespawnsPerDay: clamp(r.maxRespawnsPerDay, 0, 10, D.maxRespawnsPerDay),
+    maxReopensPerHour: clamp(r.maxReopensPerHour, 0, 20, D.maxReopensPerHour),
+    reopenHoldMinutes: clamp(r.reopenHoldMinutes, 1, 120, D.reopenHoldMinutes),
+    memoryGuardPercent: clamp(r.memoryGuardPercent, 30, 95, D.memoryGuardPercent),
+    permissionNotifyMinutes: clamp(r.permissionNotifyMinutes, 1, 24 * 60, D.permissionNotifyMinutes),
+    permissionRepeatMinutes: clamp(r.permissionRepeatMinutes, 5, 24 * 60, D.permissionRepeatMinutes),
+    permissionMaxLevel: clamp(r.permissionMaxLevel, 1, 10, D.permissionMaxLevel),
+    wakeOnError: bool(r.wakeOnError, D.wakeOnError),
+    wakeOnFailedTurn: bool(r.wakeOnFailedTurn, D.wakeOnFailedTurn),
+    wakeOnBackgroundLoss: bool(r.wakeOnBackgroundLoss, D.wakeOnBackgroundLoss),
+    watchBackgroundAgents: bool(r.watchBackgroundAgents, D.watchBackgroundAgents),
+    optOutLabel: label,
+    ownerDeskAgentId: desk,
+    deskFromLevel: clamp(r.deskFromLevel, 1, 10, D.deskFromLevel),
+    ntfyFromLevel: clamp(r.ntfyFromLevel, 1, 10, D.ntfyFromLevel),
+    maxWakesPerAgentPerHour: clamp(r.maxWakesPerAgentPerHour, 1, 30, D.maxWakesPerAgentPerHour),
+    maxExpectationWakesPerHour: clamp(r.maxExpectationWakesPerHour, 1, 100, D.maxExpectationWakesPerHour),
+    maxWakesPerRootPerHour: clamp(r.maxWakesPerRootPerHour, 1, 30, D.maxWakesPerRootPerHour),
+    maxOwnerPushPerHour: clamp(r.maxOwnerPushPerHour, 1, 100, D.maxOwnerPushPerHour),
+    maxWatchdogWakesPerHour: clamp(r.maxWatchdogWakesPerHour, 0, 100, D.maxWatchdogWakesPerHour),
+    maxApprovalPushPerHour: clamp(r.maxApprovalPushPerHour, 1, 100, D.maxApprovalPushPerHour),
+    maxOtherPushPerHour: clamp(r.maxOtherPushPerHour, 0, 100, D.maxOtherPushPerHour),
+    maxPushPerSourcePerHour: clamp(r.maxPushPerSourcePerHour, 1, 20, D.maxPushPerSourcePerHour),
+    maxActionsPerTick: clamp(r.maxActionsPerTick, 1, 50, D.maxActionsPerTick),
+    deferMaxMinutes: clamp(r.deferMaxMinutes, 5, 7 * 24 * 60, D.deferMaxMinutes),
+    selfConnect: bool(r.selfConnect, D.selfConnect),
+    injectTools: bool(r.injectTools, D.injectTools),
+  };
+}

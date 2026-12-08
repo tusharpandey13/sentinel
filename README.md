@@ -1,0 +1,154 @@
+# Sentinel
+
+Sentinel is a plugin for the Paseo agent daemon that keeps coding agents from silently stalling.
+It has two parts.
+
+- **Expectations.** An agent registers something that must happen by a deadline ("this status file says PASS within 2 h"). If the deadline passes, Sentinel wakes that agent with a self-contained prompt. Expectations live in SQLite and survive daemon restarts and the end of the agent's session.
+- **Watchdog.** Every tick Sentinel looks at all agents. It reminds the owner of permission prompts that have waited too long, and wakes an agent once after an error, a failed turn, or background tasks that were lost with the session.
+
+Sentinel never answers a permission prompt, never runs a shell command, and rate-limits every action it takes.
+
+## Requirements
+
+- Paseo 0.16.2 or later (unit tests and type checks also pass against the 0.20.1 SDK).
+- Linux for the memory guard, which reads cgroup v2 `memory.max`. Without a cgroup memory limit the guard is skipped and everything else works.
+
+## Install
+
+```bash
+paseo plugin install git:tusharpandey13/sentinel --ref v0.2.1
+```
+
+Or install from a clone:
+
+```bash
+git clone https://github.com/tusharpandey13/sentinel.git
+paseo plugin install ./sentinel
+```
+
+The daemon loads `index.server.ts` directly, so running the plugin needs no build step and no `npm install`.
+Check that it is up with `paseo plugin logs sentinel`; its startup line reports the version, the data directory and whether a push channel is configured.
+
+## Agent tools
+
+Sentinel adds three tools to interactive Claude and Codex sessions.
+An agent with the label `plugin-tools/enabled=false` does not get them, and the `injectTools` setting turns injection off entirely.
+
+| Tool | What it does |
+|---|---|
+| `expect` | Arm an expectation: `name`, `check`, `deadline`, and optional `fail_check`, `on_miss` and `on_met`. Re-arming the same name replaces the armed one. |
+| `expect_done` | Close an expectation by name with outcome `done` or `cancelled`. Pending wakes for it are dropped. |
+| `expect_list` | List the agent's armed expectations and those that ended in the last 24 h, with what Sentinel last observed. |
+
+Checks are declarative. There is no command check and no regex.
+
+| Check | Met when |
+|---|---|
+| `{type: "file_exists", path}` | the file exists |
+| `{type: "file_updated", path}` | the file changes after the expectation is armed |
+| `{type: "file_matches", path, contains \| line_prefix}` | the last 256 KB of the file contains the text, or has a line that starts with the prefix |
+| `{type: "log_line", path, contains \| line_prefix}` | a line written after arming matches |
+| `{type: "agent_status", agent, status: [...]}` | the agent's status is one of the listed ones (for example `idle`, `error`, `closed`) |
+
+A `fail_check` of the same shape counts as a miss as soon as it matches.
+`deadline` is an ISO timestamp or a duration such as `90m`, `2h` or `1d`.
+`on_miss.brief` and `on_miss.pointers` go into the wake prompt, so write them for a reader with no context.
+`on_miss.retries` (default 2) caps the wakes for that name across re-arms and replacement agents; after that the owner is told.
+`on_met: "wake"` (the default) also wakes the agent when the check passes.
+
+Example call:
+
+```json
+{
+  "name": "nightly-build",
+  "check": { "type": "file_matches", "path": "/srv/steps/build.status", "line_prefix": "PASS" },
+  "fail_check": { "type": "file_matches", "path": "/srv/steps/build.status", "line_prefix": "FAIL" },
+  "deadline": "2h",
+  "on_miss": { "brief": "The nightly build must PASS. If it failed, read build.log next to the status file and fix it.", "retries": 2 }
+}
+```
+
+## Configuration
+
+Settings live in `$PASEO_HOME/plugin-settings/sentinel/sentinel.json` and are re-read on every tick.
+Every value is clamped to a safe range; unknown or malformed values fall back to the default.
+
+```json
+{ "version": 2, "values": { "allowedRoots": ["/srv/steps"], "permissionNotifyMinutes": 10 } }
+```
+
+The settings you are most likely to change:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `allowedRoots` | `[]` | Absolute directories file checks may read. `$PASEO_HOME/plugin-data/sentinel/shared` is always allowed. |
+| `tickSeconds` | `60` | How often Sentinel evaluates (15 to 600). |
+| `permissionNotifyMinutes` | `10` | Remind the owner once a permission prompt has waited this long. |
+| `permissionRepeatMinutes` | `30` | Escalate a reminder that is still unanswered after this long. |
+| `wakeOnError`, `wakeOnFailedTurn`, `wakeOnBackgroundLoss` | `true` | Watchdog wakes, one per distinct event. |
+| `optOutLabel` | `sentinel` | An agent labelled `sentinel=off` is never woken and its permission prompts are not reported. |
+| `respawn` | `false` | Start a fresh agent with the stored brief when the owner is confirmed gone. |
+| `maxReopensPerHour` | `3` | Host-wide cap on wakes that reopen a session, plus respawns. |
+| `reopenHoldMinutes` | `10` | No reopens or respawns for this long after a daemon restart. |
+| `memoryGuardPercent` | `80` | No reopens or respawns while the daemon's cgroup working set is at or above this share of `memory.max`. |
+| `ownerDeskAgentId` | `""` | An agent whose timeline also gets a one-line, fixed-template notice. It is never prompted. |
+| `enabled` | `true` | Master switch. |
+
+The full list, with bounds, is in [`server/settings.ts`](server/settings.ts).
+
+### Push notifications (optional)
+
+Sentinel can push owner notices to an [ntfy](https://ntfy.sh) topic.
+The topic URL works as a credential, so it is never read from settings.
+Write it to a file instead:
+
+```bash
+printf 'https://ntfy.example.com/your-topic\n' > "$PASEO_HOME/plugin-data/sentinel/ntfy-url"
+chmod 600 "$PASEO_HOME/plugin-data/sentinel/ntfy-url"
+```
+
+The file must be a regular file owned by the daemon user with mode 0600, and the URL must use https.
+Pushes carry fixed templates only, such as `Agent 6a4d0f4b waits for approval (2 min)`: never permission titles, commands, file contents or agent titles.
+
+### Inspecting state
+
+The plugin exposes two RPCs: `sentinel.status` (version, settings, counts, last tick, push channel state) and `sentinel.list` (counts, or one agent's expectations when called with `{agent}`).
+Its state is in `$PASEO_HOME/plugin-data/sentinel/`: `state-v2.sqlite`, an `audit.jsonl` decision log and a `notices.jsonl` spool, all mode 0600.
+
+## Safety model
+
+Sentinel runs inside the daemon with the daemon user's rights, like every Paseo plugin. These are the rules it holds itself to:
+
+- It never answers a permission prompt and never runs a shell command.
+- It never reopens an agent that was closed or archived. An archived owner's expectations are cancelled.
+- Respawn is off by default. When it is on, an owner must be confirmed gone twice, two minutes apart; the replacement copies the owner's provider, mode (plan or default only), tool policy and labels, or Sentinel refuses and tells the owner.
+- Wake budgets belong to the agent lineage and the expectation name, so re-arming or a replacement agent never resets them.
+- Reopens and respawns are capped per hour and per day, held back after a daemon restart, and paused under memory pressure.
+- Agent-written text (titles, errors, file excerpts) is fenced and redacted in prompts and never leaves the host in a push.
+- File checks read regular files only, under an allowed root, on the same device, never through a symlink, FIFO, FUSE mount or `/proc`. All reads run in a worker thread with a deadline and per-tick byte limits, so a hostile path cannot stall the daemon.
+- Every decision is a SQLite row before it is an action, and is written to the audit log.
+
+## Limitations
+
+- Tools are injected only into interactive `claude` and `codex` sessions.
+- After a daemon restart Sentinel needs a daemon API handle. It gets one from the first hook, tool or RPC call, or by connecting itself after about a minute; self-connect works only when the daemon listens on a loopback TCP address.
+- Agents that run as the same OS user can edit the settings file and the `ntfy-url` file. Every settings change is audited with old and new hashes, and `sentinel.status` shows a hash of the push URL, but this is detection, not prevention.
+- The watchdog only reports agents that were closed; it never reopens them.
+- Sentinel is not a scheduler. It checks conditions; it does not run steps.
+
+## Development
+
+```bash
+npm install          # dev dependencies: Paseo plugin SDK, zod, TypeScript
+npm test             # node --test, no daemon needed
+npx tsc              # type check
+```
+
+`e2e/rig.sh` starts one throwaway daemon on a loopback port with a scratch `PASEO_HOME` and the mock provider, and `e2e/run.mjs` drives it.
+Set `PASEO_BIN` to the `paseo` binary and `PASEO_CLIENT_DIST` to the `@getpaseo/client/dist` directory of the same install.
+The rig refuses to start on the default daemon port 6767.
+Results are in [`e2e/RESULTS.md`](e2e/RESULTS.md).
+
+## License
+
+[MIT](LICENSE)

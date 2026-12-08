@@ -1,0 +1,6 @@
+{
+  "id": "sentinel",
+  "name": "Sentinel",
+  "description": "Agents never just sit: declarative expectations with deadlines that wake or restart the owning agent, and a watchdog that reminds the owner of stale permission prompts and wakes agents after errors, failed turns and background tasks lost with their session. No shell, never answers a permission.",
+  "requirements": { "paseo": ">=0.16.2" }
+}

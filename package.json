@@ -1,0 +1,24 @@
+{
+  "name": "paseo-sentinel",
+  "version": "0.2.1",
+  "private": true,
+  "type": "module",
+  "description": "Sentinel: durable expectations and an agent watchdog for Paseo.",
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.16.2",
+    "zod": "^4.4.3",
+    "typescript": "^5.9.3",
+    "@types/node": "^24.0.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tusharpandey13/sentinel.git"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}
