@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { writeFileSync, appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { FakeApi, world, MIN, T0 } from "./helpers.ts";
-import { parseRegistry, parseLogLine, evidenceOf, subjectOf, failLine, tokens, PENDING_MAX } from "../server/steward.ts";
+import { parseRegistry, parseLogLine, evidenceOf, subjectOf, failLine, tokens, phraseOf, hasVerb, PENDING_MAX } from "../server/steward.ts";
 import { normalizeSettings } from "../server/settings.ts";
 import { daemonBootKey } from "../server/paseo.ts";
 
@@ -277,4 +277,32 @@ test("W5-19 state survives a resume: a new armed_ms keeps the pending items and 
   writeFileSync(w.regPath, JSON.stringify({ ...w.reg, armed_ms: T0 + 2 * MIN }));
   await w.s.tick(w.api, T0 + 3 * MIN);
   assert.equal((w.db.prepare("SELECT COUNT(*) AS n FROM steward_pending WHERE req = ?").get(REQ1) as { n: number }).n, 1);
+});
+
+test("W5-20 verb phrases: a lease opened by 'lease open' and closed by 'lease end' is no open wait; 'lease end requested' does not close it; synchronous ops never open", async () => {
+  const L = "req-0100-ffffffff";
+  const lines = [
+    line(T0, L, "ask", "lease 30 min"),
+    line(T0 + MIN, L, "lease", `open ${L} until ${iso(T0 + 31 * MIN)} (30 min)`),
+    line(T0 + 2 * MIN, "req-0101-ffffffff", "op", `lease=${L} mount-data`),
+    line(T0 + 2 * MIN, "req-0101-ffffffff", "op", `end lease=${L} rc=0 mount-data`),
+    line(T0 + 6 * MIN, "req-0102-ffffffff", "lease", `end requested ${L}: revoked`),
+  ];
+  const parsed = lines.map((x) => parseLogLine(x.trimEnd())!);
+  assert.equal(phraseOf(parsed[1]), "lease open");
+  assert.equal(phraseOf(parsed[3]), "op end");
+  assert.equal(phraseOf(parsed[4]), "lease end requested");
+  assert.equal(hasVerb(parsed[4], ["lease end"]), false);
+  assert.equal(hasVerb(parsed[0], ["ask"]), true);
+  const mk = () => stewardWorld({}, {});
+  const w = mk();
+  writeFileSync(w.regPath, JSON.stringify({ ...w.reg, open_verbs: ["ask", "lease open"], close_verbs: ["lease end", "op end"] }));
+  appendFileSync(w.log, lines.join(""));
+  await w.s.tick(w.api, T0 + 7 * MIN);
+  assert.equal(sentTo(w.api, /no armed expectation/), 1, "still open before 'lease end'");
+  appendFileSync(w.log, line(T0 + 7 * MIN, L, "lease", `end ${L} result=success ops=1`));
+  await w.s.tick(w.api, T0 + 8 * MIN);
+  assert.equal((w.db.prepare("SELECT COUNT(*) AS n FROM steward_pending WHERE kind = 'open'").get() as { n: number }).n, 0);
+  assert.equal((w.db.prepare("SELECT COUNT(*) AS n FROM steward_pending WHERE kind = 'row'").get() as { n: number }).n, 0, "close verbs need no row");
+  assert.equal(parseRegistry(JSON.stringify({ ...w.reg, close_verbs: ["Lease End"] }), [w.roots], "lead1").ok, false);
 });

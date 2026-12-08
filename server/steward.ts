@@ -30,13 +30,15 @@ const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const AGENT_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const TOKEN_RE = /^[A-Za-z0-9._:+-]{4,120}$/;
 const VERB_RE = /^[a-z][a-z0-9_-]{0,20}$/;
+/** A registry verb: one word ("end") or a phrase of up to three words ("lease end"). */
+const VERB_PHRASE_RE = /^[a-z][a-z0-9_-]{0,20}( [a-z][a-z0-9_-]{0,20}){0,2}$/;
 const WORD_RE = /^[A-Za-z][A-Za-z0-9._-]{0,30}$/;
 export const PATH_SAFE = /^\/[A-Za-z0-9._/-]{1,500}$/;
 
 export interface Registry {
   version: 1; id: string; status: "armed" | "closed"; lead_agent: string; armed_ms: number;
   log: string; log_start: number; timeline: string; runbook_verified_ms: number | null;
-  state_markers: string[]; result_verbs: string[]; open_verbs: string[];
+  state_markers: string[]; result_verbs: string[]; open_verbs: string[]; close_verbs: string[];
 }
 
 /** Untrusted JSON -> a validated registry bound to `lead`, or a reason. */
@@ -66,12 +68,14 @@ export function parseRegistry(text: string, roots: string[], lead: string): { ok
     return v.every((x) => typeof x === "string" && x.length >= 1 && x.length <= 80 && !/[\r\n\0]/.test(x) && (!re || re.test(x))) ? (v as string[]) : null;
   };
   const markers = strs(r.state_markers, 10, [], null);
-  const results = strs(r.result_verbs, 5, ["end", "refused"], VERB_RE);
-  const opens = strs(r.open_verbs, 5, ["ask"], VERB_RE);
-  if (!markers || !results || !opens) return { ok: false, reason: "state_markers (short strings), result_verbs/open_verbs (lowercase words)" };
+  const results = strs(r.result_verbs, 5, ["end", "refused"], VERB_PHRASE_RE);
+  const opens = strs(r.open_verbs, 5, ["ask"], VERB_PHRASE_RE);
+  const closes = strs(r.close_verbs, 5, [], VERB_PHRASE_RE);
+  if (!markers || !results || !opens || !closes) return { ok: false, reason: "state_markers (short strings), result_verbs/open_verbs/close_verbs (lowercase words or phrases)" };
   return { ok: true, reg: {
     version: 1, id: r.id, status: r.status, lead_agent: r.lead_agent, armed_ms: num(r.armed_ms)!, log: log.path, log_start: num(r.log_start) ?? 0,
     timeline: tl.path, runbook_verified_ms: num(r.runbook_verified_ms), state_markers: markers, result_verbs: results, open_verbs: opens,
+    close_verbs: closes,
   } };
 }
 
@@ -84,6 +88,20 @@ export function parseLogLine(line: string): LogLine | null {
   const ms = Date.parse(m[1]);
   if (!Number.isFinite(ms) || !TOKEN_RE.test(m[2]) || !VERB_RE.test(m[3])) return null;
   return { ms, req: m[2], verb: m[3], rest: m[4] ?? "", raw: line };
+}
+
+/** The line's verb phrase: "verb word" when the token after it is an id or key=value ("lease end 1a2b", "op end
+ *  rc=0"), else "verb word next" (so "lease end requested ..." is not "lease end"). */
+export function phraseOf(l: LogLine): string {
+  const w = l.rest.split(/\s+/).filter(Boolean);
+  if (!w.length) return l.verb;
+  const nxt = w[1] ?? "";
+  return /^[a-z]+$/.test(nxt) ? `${l.verb} ${w[0]} ${nxt}` : `${l.verb} ${w[0]}`;
+}
+
+/** One-word entries match the verb; phrases match the line's verb phrase exactly. */
+export function hasVerb(l: LogLine, verbs: string[]): boolean {
+  return verbs.some((v) => (v.includes(" ") ? phraseOf(l) === v : l.verb === v));
 }
 
 /** Tokens a timeline row may cite for this result: the request id and the basenames of output=/status= files. */
@@ -178,7 +196,7 @@ export async function stewardTick(c: StewardCtx, now: number): Promise<Record<st
   return out;
 }
 
-type Op = { open?: LogLine; result?: LogLine; fail?: { l: LogLine; fkey: string; subject: string; line: string } };
+type Op = { open?: LogLine; result?: LogLine; close?: LogLine; fail?: { l: LogLine; fkey: string; subject: string; line: string } };
 
 async function oneRegistry(c: StewardCtx, e: StewardEntry, now: number, out: Record<string, number>) {
   const p = checkPath(e.path, c.roots);
@@ -229,8 +247,11 @@ async function oneRegistry(c: StewardCtx, e: StewardEntry, now: number, out: Rec
       if (!l || l.ms < reg.armed_ms || l.ms > now + 5 * MIN) continue;
       out.lines++;
       if (reg.state_markers.some((m) => raw.includes(m)) && l.ms > (reg.runbook_verified_ms ?? 0)) { first = first || l.ms; last = Math.max(last, l.ms); }
-      if (reg.open_verbs.includes(l.verb)) ops.push({ open: l });
-      if (reg.result_verbs.includes(l.verb)) {
+      const isResult = hasVerb(l, reg.result_verbs);
+      const isClose = !isResult && hasVerb(l, reg.close_verbs);
+      if (!isResult && !isClose && hasVerb(l, reg.open_verbs)) ops.push({ open: l });
+      if (isClose) ops.push({ close: l });
+      if (isResult) {
         ops.push({ result: l });
         const op = failed(l) ? outputPath(l) : null;
         if (op && probes < PROBES_MAX) {
@@ -255,6 +276,7 @@ async function oneRegistry(c: StewardCtx, e: StewardEntry, now: number, out: Rec
     let n = count();
     for (const o of ops) {
       if (o.open) { if (n < PENDING_MAX) n += Number(ins.run(key, o.open.req, "open", o.open.ms, JSON.stringify([o.open.req]), subjectOf(o.open)).changes); else overflow++; }
+      if (o.close) n -= Number(c.db.prepare("DELETE FROM steward_pending WHERE key = ? AND req = ? AND kind = 'open'").run(key, o.close.req).changes);
       if (o.result) {
         n -= Number(c.db.prepare("DELETE FROM steward_pending WHERE key = ? AND req = ? AND kind = 'open'").run(key, o.result.req).changes);
         if (n < PENDING_MAX) n += Number(ins.run(key, o.result.req, "row", o.result.ms, JSON.stringify(evidenceOf(o.result)), subjectOf(o.result)).changes); else overflow++;

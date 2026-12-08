@@ -121,8 +121,11 @@ A registry is a JSON file the agent writes:
 ```json
 { "version": 1, "id": "INC-1", "status": "armed", "lead_agent": "<agent id>", "armed_ms": 1767225600000,
   "log": "/srv/example/runner.log", "log_start": 0, "timeline": "/srv/example/inc/timeline.md",
-  "runbook_verified_ms": null, "state_markers": [" end deploy "], "result_verbs": ["end", "refused"], "open_verbs": ["ask"] }
+  "runbook_verified_ms": null, "state_markers": [" end deploy "], "result_verbs": ["end", "refused"], "open_verbs": ["ask", "lease open"],
+  "close_verbs": ["lease end", "op end"] }
 ```
+
+A verb is one word (`end`, matched against the line's verb) or a phrase of up to three words (`lease end`, matched against the verb plus the following word, when the token after that is an id or `key=value`, so `lease end requested ...` is not `lease end`). `result_verbs` end a request and need a timeline row; `close_verbs` only end an open wait; `open_verbs` start one.
 
 The log has one event per line: `<ISO time> <request id> <verb> <payload>`. For each armed registry, Sentinel:
 
