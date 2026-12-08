@@ -92,6 +92,8 @@ The settings you are most likely to change:
 | `reopenHoldMinutes` | `10` | No reopens or respawns for this long after a daemon restart. |
 | `memoryGuardPercent` | `80` | No reopens or respawns while the daemon's cgroup working set is at or above this share of `memory.max`. |
 | `ownerDeskAgentId` | `""` | An agent whose timeline also gets a one-line, fixed-template notice. It is never prompted. |
+| `stewardRegistries` | `[]` | Steward registries to follow up (W5, see below): `{ "path": "/abs/registry.json", "lead": "<agent id>" }` each. |
+| `stewardResumeCommand` | `""` | Sent, followed by the registry id, to a lead whose hooks died with a daemon restart. Empty: no resume wakes. |
 | `enabled` | `true` | Master switch. |
 
 The full list, with bounds, is in [`server/settings.ts`](server/settings.ts).
@@ -109,6 +111,31 @@ chmod 600 "$PASEO_HOME/plugin-data/sentinel/ntfy-url"
 
 The file must be a regular file owned by the daemon user with mode 0600, and the URL must use https.
 Pushes carry fixed templates only, such as `Agent 6a4d0f4b waits for approval (2 min)`: never permission titles, commands, file contents or agent titles.
+
+### Steward registries (W5, optional)
+
+An agent that keeps records through session-scoped hooks (an "incident steward" skill, for example) loses those hooks when its session ends. Sentinel can carry the part that must outlive the session. List each registry in `stewardRegistries` as `{ "path": "<absolute path under allowedRoots>", "lead": "<agent id>" }`; W5 is off while the list is empty. The `lead` binding lives in settings, not in the file: a registry whose `lead_agent` differs is ignored, so writing a file never lets anyone wake another agent.
+
+A registry is a JSON file the agent writes:
+
+```json
+{ "version": 1, "id": "INC-1", "status": "armed", "lead_agent": "<agent id>", "armed_ms": 1767225600000,
+  "log": "/srv/example/runner.log", "log_start": 0, "timeline": "/srv/example/inc/timeline.md",
+  "runbook_verified_ms": null, "state_markers": [" end deploy "], "result_verbs": ["end", "refused"], "open_verbs": ["ask"] }
+```
+
+The log has one event per line: `<ISO time> <request id> <verb> <payload>`. For each armed registry, Sentinel:
+
+| What | Effect |
+|---|---|
+| The registry was armed before the daemon started, and the lead is idle | Wakes the lead with exactly `<stewardResumeCommand> <id>` on the first tick that has the daemon API (about a minute after a restart), once per boot. It goes alone and first: the lead's other wakes wait until after it |
+| A result line (`result_verbs`) whose request id, `output=` or `status=` file name does not appear in the timeline | Wakes the lead after `stewardRowMinutes`, then tells the owner after `stewardOwnerMinutes` |
+| A `state_markers` line newer than `runbook_verified_ms` | Wakes the lead after `stewardVerifyMinutes`, then tells the owner after twice that |
+| The lead is closed or gone while the registry is armed | Tells the owner once per boot. It never reopens the lead |
+| The same subject fails twice with the same `FAIL:`/`REFUSED:` line in its output, within `stewardRecurrenceHours` | Tells the owner |
+| An open request (`open_verbs`) that no armed expectation of the lead names | Wakes the lead after `stewardWatchdogMinutes` |
+
+Registry fields are validated (paths: letters, digits and `. _ / -` only, under the allowed roots). Each tick reads at most 256 KB of log and 5 output tails per registry, tracks at most 200 pending items, and sends at most one wake per kind per registry per hour, listing the ids. Lines from before `armed_ms` or more than 5 minutes in the future are ignored.
 
 ### Inspecting state
 

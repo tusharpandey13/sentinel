@@ -15,12 +15,12 @@ import { Sentinel, type ExpRow, type Owner } from "./server/engine.ts";
 import { normalizeSettings } from "./server/settings.ts";
 import { describe, type Check } from "./server/checks.ts";
 import { ntfyPusher, readNtfyUrl } from "./server/ntfy.ts";
-import { adapt, selfConnect, ownerRespawnCfg, daemonListen } from "./server/paseo.ts";
+import { adapt, selfConnect, ownerRespawnCfg, daemonListen, daemonBootKey } from "./server/paseo.ts";
 import { WorkerReader } from "./server/reader.ts";
 import { cgroupMemRatio } from "./server/mem.ts";
 import { iso, oneLine, hash } from "./server/text.ts";
 
-const VERSION = "0.2.1";
+const VERSION = "0.3.0";
 
 function paseoHome(): string {
   const raw = process.env.PASEO_HOME ?? "~/.paseo";
@@ -56,7 +56,7 @@ export default function contribute(server: PluginServerContext) {
   const reader = new WorkerReader(10_000, (path, n) => { audit.line({ event: "reader.stuck", path, stuck: n }); log(`sentinel: file read stuck (${n}): ${path}`); });
   const engine = new Sentinel({
     db, audit, spool: new AuditLog(dataDir, "notices.jsonl"), sharedDir, reader,
-    boot: `daemon-pid:${process.ppid}`, push: ntfyPusher(ntfyPath, fetch, TEST_HOOKS), log, memRatio: () => cgroupMemRatio(),
+    boot: daemonBootKey(process.ppid), push: ntfyPusher(ntfyPath, fetch, TEST_HOOKS), log, memRatio: () => cgroupMemRatio(),
     readCfg: (agent) => ownerRespawnCfg(reader, home, agent),
   });
   const cleanups: Array<() => void> = [() => reader.close()];

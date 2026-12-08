@@ -49,7 +49,14 @@ function probe(req) {
     }
     const buf = Buffer.alloc(len);
     const n = len ? fs.readSync(fd, buf, 0, len, start) : 0;
-    out.text = buf.subarray(0, n).toString("utf8"); out.start = start; out.read = n; out.size = f.size; out.ino = f.ino;
+    if (req.cut) {
+      // Whole lines only, with the byte offset of the cut (never derived from decoded text); a full chunk with no
+      // newline is one giant line and is skipped so the reader never gets stuck.
+      const k = n ? buf.lastIndexOf(10, n - 1) : -1;
+      if (k >= 0) { out.text = buf.subarray(0, k + 1).toString("utf8"); out.cut = k + 1; }
+      else { out.text = ""; out.cut = n > 0 && n >= Math.min(Number(req.len) || 0, MAX_READ) ? n : 0; }
+    } else out.text = buf.subarray(0, n).toString("utf8");
+    out.start = start; out.read = n; out.size = f.size; out.ino = f.ino;
     return out;
   } finally { fs.closeSync(fd); }
 }
@@ -76,9 +83,9 @@ parentPort.on("message", (m) => {
 });
 `;
 
-export type ProbeReq = { op?: "probe"; path: string; roots: string[]; len?: number; start?: number; ino?: number; tail?: number } | { op: "find"; base: string; id: string };
+export type ProbeReq = { op?: "probe"; path: string; roots: string[]; len?: number; start?: number; ino?: number; tail?: number; cut?: boolean } | { op: "find"; base: string; id: string };
 export type ProbeRes =
-  | { ok: true; size: number; mtimeMs: number; ino: number; text?: string; start?: number; read?: number; reset?: boolean }
+  | { ok: true; size: number; mtimeMs: number; ino: number; text?: string; start?: number; read?: number; reset?: boolean; cut?: number }
   | { ok: false; reason: string; detail?: string };
 
 export interface Reader { probe(req: ProbeReq): Promise<ProbeRes>; close(): void; stuck: number; disabled: boolean }

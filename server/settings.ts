@@ -50,6 +50,15 @@ export interface Settings {
   selfConnect: boolean;
   /** Inject the expect tools into claude/codex sessions (the only work on the agent-open path). */
   injectTools: boolean;
+  /** W5: steward registry files (absolute, under allowedRoots), each bound to the one agent it may wake. Empty = off. */
+  stewardRegistries: Array<{ path: string; lead: string }>;
+  /** W5: the command a lead gets after a daemon restart, followed by the registry id. Empty = no resume wakes. */
+  stewardResumeCommand: string;
+  stewardRowMinutes: number;
+  stewardOwnerMinutes: number;
+  stewardVerifyMinutes: number;
+  stewardWatchdogMinutes: number;
+  stewardRecurrenceHours: number;
 }
 
 export const DEFAULTS: Settings = {
@@ -89,6 +98,13 @@ export const DEFAULTS: Settings = {
   deferMaxMinutes: 120,
   selfConnect: true,
   injectTools: true,
+  stewardRegistries: [],
+  stewardResumeCommand: "",
+  stewardRowMinutes: 15,
+  stewardOwnerMinutes: 45,
+  stewardVerifyMinutes: 20,
+  stewardWatchdogMinutes: 5,
+  stewardRecurrenceHours: 24,
 };
 
 const clamp = (v: unknown, lo: number, hi: number, d: number) => {
@@ -105,6 +121,12 @@ export function normalizeSettings(raw: unknown): Settings {
   const label = typeof r.optOutLabel === "string" && /^[A-Za-z0-9._/-]{1,64}$/.test(r.optOutLabel) ? r.optOutLabel : D.optOutLabel;
   const desk = typeof r.ownerDeskAgentId === "string" && /^[A-Za-z0-9_-]{0,64}$/.test(r.ownerDeskAgentId) ? r.ownerDeskAgentId : D.ownerDeskAgentId;
   const maxRetries = clamp(r.maxRetries, 0, 10, D.maxRetries);
+  const regs = Array.isArray(r.stewardRegistries) ? r.stewardRegistries.filter((x): x is { path: string; lead: string } => {
+    const o = x as Record<string, unknown> | null;
+    return !!o && typeof o === "object" && typeof o.path === "string" && /^\/[A-Za-z0-9._/-]{1,500}$/.test(o.path) && !o.path.split("/").includes("..")
+      && typeof o.lead === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(o.lead);
+  }).map((o) => ({ path: o.path, lead: o.lead })).slice(0, 8) : D.stewardRegistries;
+  const resume = typeof r.stewardResumeCommand === "string" && (r.stewardResumeCommand === "" || /^\/[a-z0-9][a-z0-9-]{0,40}( [a-z0-9][a-z0-9-]{0,20}){0,2}$/.test(r.stewardResumeCommand)) ? r.stewardResumeCommand : D.stewardResumeCommand;
   return {
     enabled: bool(r.enabled, D.enabled),
     tickSeconds: clamp(r.tickSeconds, 15, 600, D.tickSeconds),
@@ -142,5 +164,12 @@ export function normalizeSettings(raw: unknown): Settings {
     deferMaxMinutes: clamp(r.deferMaxMinutes, 5, 7 * 24 * 60, D.deferMaxMinutes),
     selfConnect: bool(r.selfConnect, D.selfConnect),
     injectTools: bool(r.injectTools, D.injectTools),
+    stewardRegistries: regs,
+    stewardResumeCommand: resume,
+    stewardRowMinutes: clamp(r.stewardRowMinutes, 2, 240, D.stewardRowMinutes),
+    stewardOwnerMinutes: clamp(r.stewardOwnerMinutes, 5, 24 * 60, D.stewardOwnerMinutes),
+    stewardVerifyMinutes: clamp(r.stewardVerifyMinutes, 2, 24 * 60, D.stewardVerifyMinutes),
+    stewardWatchdogMinutes: clamp(r.stewardWatchdogMinutes, 1, 120, D.stewardWatchdogMinutes),
+    stewardRecurrenceHours: clamp(r.stewardRecurrenceHours, 1, 168, D.stewardRecurrenceHours),
   };
 }

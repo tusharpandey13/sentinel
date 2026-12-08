@@ -14,6 +14,7 @@ import { parseDeadline, parseDuration, clean, oneLine, fence, iso, ago, hash, re
 import { DEFAULTS, type Settings } from "./settings.ts";
 import { tx, getMeta, setMeta, type AuditLog } from "./store.ts";
 import type { Reader } from "./reader.ts";
+import { stewardTick, ensureStewardSchema } from "./steward.ts";
 
 export interface PermLike { id: string; name?: string; kind?: string; title?: string }
 export interface AgentSnap {
@@ -99,6 +100,7 @@ export class Sentinel {
     const start = o.startMs ?? Date.now();
     if (getMeta(this.db, "boot") !== this.boot) { setMeta(this.db, "boot", this.boot); setMeta(this.db, "boot_ms", String(start)); this.audit.line({ event: "boot", boot: this.boot }); }
     this.bootMs = Number(getMeta(this.db, "boot_ms") ?? start);
+    ensureStewardSchema(this.db);
     // A respawn that was in flight when the plugin died is retried (the idempotency key makes it the same agent).
     this.db.prepare("UPDATE actions SET status = 'pending' WHERE status = 'creating'").run();
   }
@@ -214,6 +216,20 @@ export class Sentinel {
 
   // ---------------------------------------------------------------- outbox
 
+  /** W5: follow up steward registries (re-arm after a restart first). Wakes and notices go through the outbox. */
+  async steward(byId: Map<string, AgentSnap> | null, now: number) {
+    const s = this.settings;
+    return stewardTick({
+      db: this.db, reader: this.reader, roots: this.roots(), bootMs: this.bootMs, boot: this.boot, statusOf: this.statusOf(byId),
+      closedMs: (agent) => (this.db.prepare("SELECT closed_ms FROM agents WHERE agent = ?").get(agent) as { closed_ms: number } | undefined)?.closed_ms ?? 0,
+      enqueueWake: (dedupe, agent, text, cls, prio) => this.enqueue({ dedupe, kind: "wake", cls, prio, agent, text }, now),
+      notifyOwner: (dedupe, agent, level, title, push, body) => this.notify(dedupe, agent, "owner", level, title, push, body, now),
+      audit: (e) => this.audit.line(e),
+      settings: { registries: s.stewardRegistries, resume: s.stewardResumeCommand, rowMin: s.stewardRowMinutes, ownerMin: s.stewardOwnerMinutes,
+        verifyMin: s.stewardVerifyMinutes, watchdogMin: s.stewardWatchdogMinutes, recurrenceHours: s.stewardRecurrenceHours },
+    }, now);
+  }
+
   private enqueue(a: { dedupe: string; kind: "wake" | "notify"; cls: string; prio: number; agent: string | null; source?: string | null; ref?: string | null; level?: number; text: string }, now: number): boolean {
     const r = this.db.prepare(`INSERT INTO actions (dedupe, kind, cls, prio, agent, source, ref, level, text, status, attempts, created_ms, next_ms, updated_ms)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?) ON CONFLICT(dedupe) DO NOTHING`).run(a.dedupe, a.kind, a.cls, a.prio, a.agent, a.source ?? a.agent, a.ref ?? null, a.level ?? 1, a.text, now, now, now);
@@ -259,6 +275,7 @@ export class Sentinel {
       if (agents) this.restartSummary(agents, now);
       summary.expectations = await this.evaluateExpectations(byId, now);
       if (api && agents) summary.watchdog = await this.watchdog(api, agents, now);
+      if (this.settings.stewardRegistries.length) summary.steward = await this.steward(byId, now);
       summary.delivered = await this.deliver(api, now);
       if (this.reader.disabled) {
         summary.fileChecks = "disabled";
@@ -491,6 +508,9 @@ export class Sentinel {
     if (old.length) {
       tx(this.db, () => {
         for (const o of old) this.setAct(o.id, "suppressed", "too_old", now);
+        for (const o of old.filter((x) => x.cls === "resume")) this.notify(`resume-dropped:${o.id}`, o.agent, "owner", 2, "Sentinel: resume not delivered",
+          `Sentinel could not deliver the steward resume to agent ${shortId(o.agent)}; run it yourself`,
+          `The steward resume command for agent ${o.agent} could not be delivered within ${2 * s.deferMaxMinutes} min (agent busy or closed). Run it in that agent's session.`, now);
         // Dropped expectation wakes always reach the owner: one owner notice per agent per hour.
         const byAg = new Map<string, number>();
         for (const o of old.filter((x) => x.cls === "exp")) byAg.set(o.agent, (byAg.get(o.agent) ?? 0) + 1);
@@ -523,11 +543,25 @@ export class Sentinel {
         return ok;
       });
       if (!live.length) continue;
+      // A resume command must arrive alone, verbatim (a slash command) and first: while one is pending for this agent,
+      // its other wakes wait until after it; when it is due, it goes alone and the rest follow on a later tick.
+      const resumeAct = live.find((x) => x.cls === "resume");
+      if (!resumeAct) {
+        const pr = this.db.prepare("SELECT next_ms, created_ms FROM actions WHERE kind = 'wake' AND cls = 'resume' AND status = 'pending' AND agent = ?").get(agent) as { next_ms: number; created_ms: number } | undefined;
+        if (pr && now - pr.created_ms < 10 * 60_000) { for (const x of live) this.setAct(x.id, "pending", "after_resume", now, Math.min(Math.max(pr.next_ms, now) + 60_000, pr.created_ms + 10 * 60_000)); continue; }
+      } else if (live.length > 1) {
+        for (const x of live) if (x !== resumeAct) this.setAct(x.id, "pending", "after_resume", now, now + 60_000);
+        live.splice(0, live.length, resumeAct);
+      }
       const hasExp = live.some((x) => x.cls === "exp");
       const defer = (reason: string, ms: number) => { for (const x of live) this.setAct(x.id, "pending", reason, now, now + ms); out.deferred++; };
-      const cls = hasExp ? "wake_exp" : "wake_watch";
+      const isResume = live.length === 1 && live[0].cls === "resume";
+      const cls = isResume ? "wake_resume" : hasExp ? "wake_exp" : "wake_watch";
       const clsMax = hasExp ? s.maxExpectationWakesPerHour : s.maxWatchdogWakesPerHour;
-      if (this.rateCount("wake", agent, now) >= s.maxWakesPerAgentPerHour || this.rateCount("wake_root", root, now) >= s.maxWakesPerRootPerHour || this.rateCount(cls, null, now) >= clsMax) {
+      const limited = isResume
+        ? this.rateCount("wake_resume", agent, now) >= 2
+        : this.rateCount("wake", agent, now) >= s.maxWakesPerAgentPerHour || this.rateCount("wake_root", root, now) >= s.maxWakesPerRootPerHour || this.rateCount(cls, null, now) >= clsMax;
+      if (limited) {
         if (live.some((x) => x.reason !== "rate_limited")) this.audit.line({ event: "wake.rate_limited", agent, cls, actions: live.length });
         defer("rate_limited", 10 * 60_000); continue;
       }
@@ -539,7 +573,12 @@ export class Sentinel {
       this.db.prepare("UPDATE agents SET notfound_ms = 0 WHERE agent = ?").run(agent);
       if (snap.archivedAt) { this.onArchive(agent, now); this.stopArchived(agent, now); for (const x of live) this.setAct(x.id, "dropped", "agent_archived", now); continue; }
       const watchOnly = live.every((x) => x.cls !== "exp");
-      if (watchOnly && this.optedOut(snap)) { for (const x of live) this.setAct(x.id, "skipped", "opt_out", now); continue; }
+      if (watchOnly && this.optedOut(snap)) {
+        for (const x of live) this.setAct(x.id, "skipped", "opt_out", now);
+        if (live.some((x) => x.cls === "resume")) this.notify(`resume-optout:${agent}:${this.boot}`, agent, "owner", 2, "Sentinel: resume not sent",
+          `Sentinel did not send the steward resume to agent ${shortId(agent)}: it is opted out`, `Agent ${agent} is labelled ${this.settings.optOutLabel}=off, so Sentinel did not send it the steward resume command after the restart.`, now);
+        continue;
+      }
       const text = live.length === 1 ? live[0].text : mergePrompts(live.map((x) => x.text));
       const oldest = Math.min(...live.map((x) => x.created_ms));
       const tooLong = now - oldest > s.deferMaxMinutes * 60_000;
@@ -586,7 +625,8 @@ export class Sentinel {
       try { await api.send(agent, text); sent = true; } catch (e) { this.audit.line({ event: "wake.send_failed", agent, error: oneLine((e as Error)?.message, 160) }); }
       if (sent) {
         tx(this.db, () => {
-          this.rate("wake", agent, now); this.rate(cls, null, now); this.rate("wake_root", root, now);
+          if (isResume) this.rate("wake_resume", agent, now);
+          else { this.rate("wake", agent, now); this.rate(cls, null, now); this.rate("wake_root", root, now); }
           if (reopen) this.rate("reopen", null, now);
           this.db.prepare("UPDATE agents SET woke_ms = ? WHERE agent = ?").run(now, agent);
           for (const x of live) this.setAct(x.id, "sent", reopen ? "reopened" : null, now);

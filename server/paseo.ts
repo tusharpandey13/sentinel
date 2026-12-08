@@ -75,6 +75,15 @@ export async function ownerRespawnCfg(reader: Reader, paseoHome: string, agentId
   };
 }
 
+/** The daemon's identity for restart detection: its pid, its process start time and the kernel boot id, so a
+ *  reboot that hands the daemon the same pid still counts as a restart. Falls back to the pid alone. */
+export function daemonBootKey(ppid: number, read: (p: string) => string = (p) => readFileSync(p, "utf8")): string {
+  let start = "", boot = "";
+  try { start = read(`/proc/${ppid}/stat`).split(") ").pop()!.split(" ")[19] ?? ""; } catch { start = ""; }
+  try { boot = read("/proc/sys/kernel/random/boot_id").trim().slice(0, 8); } catch { boot = ""; }
+  return `daemon-pid:${ppid}${/^\d+$/.test(start) ? `:${start}` : ""}${/^[0-9a-f]{8}$/.test(boot) ? `:${boot}` : ""}`;
+}
+
 const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\]):\d{2,5}$/;
 
 /** Only the daemon's own environment (inherited by the plugin child) or the default; never config.json, which

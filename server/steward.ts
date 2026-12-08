@@ -1,0 +1,335 @@
+// W5, the steward watcher: the durable half of an in-session "steward" (a skill whose hooks die with the session).
+// The owner lists registry files in settings, each bound to the lead agent that may be woken for it. Sentinel reads
+// them and, from files alone, follows up what must outlive the session:
+//   1. the daemon started after the registry was armed and the lead is idle -> wake it with the configured resume
+//      command (a fixed template: command + registry id), first and alone, so it re-arms its session hooks;
+//   2. result lines whose evidence (request id, output/status file name) is not in the timeline -> wake, later owner;
+//   3. a state-change line newer than runbook_verified_ms -> wake, later owner;
+//   4. the lead closed or gone while armed -> owner (never a reopen);
+//   5. the same subject failing with the same FAIL line twice in the window -> owner;
+//   6. an open request that no armed expectation of the lead names -> wake.
+// Declarative only: no shell, no regex from files, every read through the worker Reader under allowedRoots, bounded
+// work per tick, wakes and notices aggregated per registry per hour, all text in prompts from validated tokens.
+import { basename } from "node:path";
+import type { DatabaseSync } from "node:sqlite";
+import type { Reader } from "./reader.ts";
+import type { AgentStatusName } from "./checks.ts";
+import { checkPath } from "./checks.ts";
+import { hash, iso, oneLine } from "./text.ts";
+import { tx } from "./store.ts";
+
+export const REG_MAX = 64 * 1024;
+export const CHUNK = 256 * 1024;          // log bytes per registry per tick
+export const PROBES_MAX = 5;              // output-file tail reads per registry per tick
+export const PENDING_MAX = 200;           // tracked results/open requests per registry
+export const LIST_MAX = 5;                // ids named in one aggregated wake or notice
+const MIN = 60_000;
+const HOUR = 3_600_000;
+const DAY = 86_400_000;
+const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+export const AGENT_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const TOKEN_RE = /^[A-Za-z0-9._:+-]{4,120}$/;
+const VERB_RE = /^[a-z][a-z0-9_-]{0,20}$/;
+const WORD_RE = /^[A-Za-z][A-Za-z0-9._-]{0,30}$/;
+export const PATH_SAFE = /^\/[A-Za-z0-9._/-]{1,500}$/;
+
+export interface Registry {
+  version: 1; id: string; status: "armed" | "closed"; lead_agent: string; armed_ms: number;
+  log: string; log_start: number; timeline: string; runbook_verified_ms: number | null;
+  state_markers: string[]; result_verbs: string[]; open_verbs: string[];
+}
+
+/** Untrusted JSON -> a validated registry bound to `lead`, or a reason. */
+export function parseRegistry(text: string, roots: string[], lead: string): { ok: true; reg: Registry } | { ok: false; reason: string } {
+  let r: Record<string, unknown>;
+  try { r = JSON.parse(text); } catch { return { ok: false, reason: "not JSON" }; }
+  if (!r || typeof r !== "object" || Array.isArray(r)) return { ok: false, reason: "not an object" };
+  if (r.version !== 1) return { ok: false, reason: "version must be 1" };
+  if (typeof r.id !== "string" || !ID_RE.test(r.id)) return { ok: false, reason: "bad id" };
+  if (r.status !== "armed" && r.status !== "closed") return { ok: false, reason: "status must be armed or closed" };
+  if (typeof r.lead_agent !== "string" || !AGENT_RE.test(r.lead_agent)) return { ok: false, reason: "bad lead_agent" };
+  if (r.lead_agent !== lead) return { ok: false, reason: "lead_agent is not the lead configured for this registry" };
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null);
+  if (num(r.armed_ms) === null) return { ok: false, reason: "bad armed_ms" };
+  const path = (v: unknown, name: string) => {
+    if (typeof v !== "string" || !PATH_SAFE.test(v)) return { ok: false as const, reason: `${name}: only letters, digits and . _ / -` };
+    const c = checkPath(v, roots);
+    return c.ok ? c : { ok: false as const, reason: `${name}: ${c.reason}` };
+  };
+  const log = path(r.log, "log");
+  if (!log.ok) return log;
+  const tl = path(r.timeline, "timeline");
+  if (!tl.ok) return tl;
+  const strs = (v: unknown, max: number, dflt: string[], re: RegExp | null) => {
+    if (v === undefined) return dflt;
+    if (!Array.isArray(v) || v.length > max) return null;
+    return v.every((x) => typeof x === "string" && x.length >= 1 && x.length <= 80 && !/[\r\n\0]/.test(x) && (!re || re.test(x))) ? (v as string[]) : null;
+  };
+  const markers = strs(r.state_markers, 10, [], null);
+  const results = strs(r.result_verbs, 5, ["end", "refused"], VERB_RE);
+  const opens = strs(r.open_verbs, 5, ["ask"], VERB_RE);
+  if (!markers || !results || !opens) return { ok: false, reason: "state_markers (short strings), result_verbs/open_verbs (lowercase words)" };
+  return { ok: true, reg: {
+    version: 1, id: r.id, status: r.status, lead_agent: r.lead_agent, armed_ms: num(r.armed_ms)!, log: log.path, log_start: num(r.log_start) ?? 0,
+    timeline: tl.path, runbook_verified_ms: num(r.runbook_verified_ms), state_markers: markers, result_verbs: results, open_verbs: opens,
+  } };
+}
+
+export interface LogLine { ms: number; req: string; verb: string; rest: string; raw: string }
+
+/** "<ISO time> <request id> <verb> <payload>" -> fields, or null. */
+export function parseLogLine(line: string): LogLine | null {
+  const m = /^(\S+) (\S+) (\S+)(?: (.*))?$/.exec(line);
+  if (!m) return null;
+  const ms = Date.parse(m[1]);
+  if (!Number.isFinite(ms) || !TOKEN_RE.test(m[2]) || !VERB_RE.test(m[3])) return null;
+  return { ms, req: m[2], verb: m[3], rest: m[4] ?? "", raw: line };
+}
+
+/** Tokens a timeline row may cite for this result: the request id and the basenames of output=/status= files. */
+export function evidenceOf(l: LogLine): string[] {
+  const ev = [l.req];
+  for (const k of ["output", "status"]) {
+    const m = new RegExp(`\\b${k}=(/\\S+)`).exec(l.rest);
+    if (m) { const b = basename(m[1]); if (TOKEN_RE.test(b)) ev.push(b); }
+  }
+  return ev;
+}
+
+/** Up to 3 plain words of the payload before the first id, number, path or key=value: "job deploy". */
+export function subjectOf(l: LogLine): string {
+  const words: string[] = [];
+  for (const w of l.rest.split(/\s+/)) {
+    if (!w) continue;
+    if (!WORD_RE.test(w) || /\d/.test(w)) break;
+    words.push(w);
+    if (words.length >= 3) break;
+  }
+  return words.join(" ");
+}
+
+export function failed(l: LogLine): boolean {
+  if (l.verb === "refused") return true;
+  const m = /\brc=([A-Za-z0-9-]+)/.exec(l.rest);
+  return !!m && m[1] !== "0";
+}
+
+export function outputPath(l: LogLine): string | null {
+  const m = /\boutput=(\/\S+)/.exec(l.rest);
+  return m && PATH_SAFE.test(m[1]) ? m[1] : null;
+}
+
+/** The last "FAIL:" / "REFUSED:" line of an output tail, digits masked, for the recurrence key. */
+export function failLine(tail: string): string | null {
+  let last: string | null = null;
+  for (const ln of tail.split("\n")) if (ln.startsWith("FAIL:") || ln.startsWith("REFUSED:")) last = ln;
+  return last === null ? null : oneLine(last.replace(/\d+/g, "#"), 160);
+}
+
+/** Whole tokens of a text, for evidence matching (no substring hits). */
+export function tokens(text: string): Set<string> {
+  return new Set(text.split(/[^A-Za-z0-9._:+-]+/).filter((t) => t.length >= 4));
+}
+
+export const STEWARD_SCHEMA = `
+CREATE TABLE IF NOT EXISTS steward_log (key TEXT PRIMARY KEY, regpath TEXT NOT NULL, offset INTEGER NOT NULL, ino INTEGER,
+  change_first_ms INTEGER NOT NULL DEFAULT 0, change_last_ms INTEGER NOT NULL DEFAULT 0, updated_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS steward_pending (key TEXT NOT NULL, req TEXT NOT NULL, kind TEXT NOT NULL, line_ms INTEGER NOT NULL,
+  evidence TEXT NOT NULL, subject TEXT NOT NULL, stage INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (key, req, kind));
+CREATE TABLE IF NOT EXISTS steward_fail (key TEXT NOT NULL, req TEXT NOT NULL, fkey TEXT NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY (key, req));
+`;
+
+export function ensureStewardSchema(db: DatabaseSync) { db.exec(STEWARD_SCHEMA); }
+
+const list = (reqs: string[]) => reqs.slice(0, LIST_MAX).join(", ") + (reqs.length > LIST_MAX ? ` and ${reqs.length - LIST_MAX} more` : "");
+const resumeHint = (resume: string, id: string) => (resume ? ` If your steward's hooks are gone (restart, /clear), run \`${resume} ${id}\` first.` : "");
+
+export function rowPrompt(regId: string, reqs: string[], mins: number, timeline: string, resume: string): string {
+  return `[sentinel] Incident ${regId}: ${reqs.length} runner result(s) have no timeline row after ${mins} min: ${list(reqs)}.\n\n` +
+    `Timeline: ${timeline}. Your steward's sync writes these rows.${resumeHint(resume, regId)} Then add the judgment each result needs.`;
+}
+export function verifyPrompt(regId: string, changeMs: number, verifiedMs: number | null, resume: string): string {
+  return `[sentinel] Incident ${regId}: a state change at ${iso(changeMs)} is newer than the runbook's last verification (${verifiedMs ? iso(verifiedMs) : "never"}). ` +
+    `Re-verify the runbook's live state and push.${resumeHint(resume, regId)}`;
+}
+export function watchdogPrompt(regId: string, reqs: string[], log: string): string {
+  return `[sentinel] Incident ${regId}: ${reqs.length} open request(s) have no armed expectation watching them: ${list(reqs)}.\n\n` +
+    `Call the expect tool for each: check {type: "log_line", path: "${log}", contains: "<request id> "}, a deadline, and on_miss.brief written for a reader with no context.`;
+}
+
+export interface StewardEntry { path: string; lead: string }
+export interface StewardCtx {
+  db: DatabaseSync; reader: Reader; roots: string[]; bootMs: number; boot: string;
+  statusOf: ((id: string) => AgentStatusName) | null;
+  closedMs: (agent: string) => number;
+  enqueueWake: (dedupe: string, agent: string, text: string, cls: string, prio: number) => boolean;
+  notifyOwner: (dedupe: string, agent: string | null, level: number, title: string, push: string, body: string) => boolean;
+  audit: (e: Record<string, unknown>) => void;
+  settings: { registries: StewardEntry[]; resume: string; rowMin: number; ownerMin: number; verifyMin: number; watchdogMin: number; recurrenceHours: number };
+}
+
+/** One pass over every listed registry. Never throws (errors are audited); returns counts. */
+export async function stewardTick(c: StewardCtx, now: number): Promise<Record<string, number>> {
+  const out = { registries: 0, resumes: 0, rowWakes: 0, ownerNotices: 0, verifyWakes: 0, watchdogWakes: 0, recurrences: 0, invalid: 0, lines: 0 };
+  for (const e of c.settings.registries.slice(0, 8)) {
+    try { await oneRegistry(c, e, now, out); }
+    catch (err) { c.audit({ event: "steward.error", registry: e.path, error: oneLine((err as Error)?.message ?? err, 160) }); }
+  }
+  return out;
+}
+
+type Op = { open?: LogLine; result?: LogLine; fail?: { l: LogLine; fkey: string; subject: string; line: string } };
+
+async function oneRegistry(c: StewardCtx, e: StewardEntry, now: number, out: Record<string, number>) {
+  const p = checkPath(e.path, c.roots);
+  if (!p.ok) { out.invalid++; return; }
+  const f = await c.reader.probe({ path: p.path, roots: c.roots, tail: REG_MAX });
+  if (!f.ok || f.text === undefined) return;
+  if (f.size > REG_MAX) { out.invalid++; c.audit({ event: "steward.invalid", registry: p.path, reason: "registry over 64 KB" }); return; }
+  const parsed = parseRegistry(f.text, c.roots, e.lead);
+  if (!parsed.ok) { out.invalid++; c.audit({ event: "steward.invalid", registry: p.path, reason: parsed.reason }); return; }
+  const reg = parsed.reg;
+  const regpath = hash(p.path);
+  const key = hash(`${p.path}|${reg.log}`);
+  if (reg.status !== "armed") return;
+  out.registries++;
+  const s = c.settings;
+  const st = c.statusOf ? c.statusOf(reg.lead_agent) : null;
+  const hourB = Math.floor(now / HOUR);
+
+  // 4. the lead is closed or gone: tell the owner, never reopen
+  if (st === "closed" || st === "gone" || st === "archived") {
+    if (c.notifyOwner(`steward:lead:${key}:${st}:${c.boot}`, st === "gone" ? null : reg.lead_agent, 2, "Sentinel: incident lead not running",
+      `Sentinel: the lead of incident ${reg.id} is ${st}; reopen it${s.resume ? `, then run ${s.resume} ${reg.id}` : ""}`,
+      `Incident ${reg.id} is armed, but its lead agent ${reg.lead_agent} is ${st}. Sentinel never reopens agents.${s.resume ? ` Reopen it and run \`${s.resume} ${reg.id}\` so its hooks are re-armed.` : ""}`)) out.ownerNotices++;
+  }
+  // 1. re-arm after a daemon restart: first, alone, once per boot (again after the owner reopens a closed lead)
+  if (s.resume && reg.armed_ms < c.bootMs && st === "idle") {
+    if (c.enqueueWake(`steward:resume:${key}:${c.boot}:${c.closedMs(reg.lead_agent)}`, reg.lead_agent, `${s.resume} ${reg.id}`, "resume", 0)) out.resumes++;
+  }
+
+  // read one bounded chunk of new log lines (byte offsets from the worker; giant lines skipped)
+  tx(c.db, () => {
+    c.db.prepare("DELETE FROM steward_pending WHERE key IN (SELECT key FROM steward_log WHERE regpath = ? AND key != ?)").run(regpath, key);
+    c.db.prepare("DELETE FROM steward_fail WHERE key IN (SELECT key FROM steward_log WHERE regpath = ? AND key != ?)").run(regpath, key);
+    c.db.prepare("DELETE FROM steward_log WHERE regpath = ? AND key != ?").run(regpath, key);
+  });
+  const row = c.db.prepare("SELECT offset, ino, change_first_ms, change_last_ms FROM steward_log WHERE key = ?").get(key) as
+    { offset: number; ino: number | null; change_first_ms: number; change_last_ms: number } | undefined;
+  const r = await c.reader.probe({ path: reg.log, roots: c.roots, start: row ? row.offset : reg.log_start, len: CHUNK, ino: row?.ino ?? undefined, cut: true });
+  let first = row?.change_first_ms ?? 0;
+  let last = row?.change_last_ms ?? 0;
+  const ops: Op[] = [];
+  let offset = row ? row.offset : reg.log_start;
+  if (r.ok) {
+    offset = (r.start ?? 0) + (r.cut ?? 0);
+    let probes = 0;
+    for (const raw of (r.text ?? "").split("\n")) {
+      const l = parseLogLine(raw);
+      if (!l || l.ms < reg.armed_ms || l.ms > now + 5 * MIN) continue;
+      out.lines++;
+      if (reg.state_markers.some((m) => raw.includes(m)) && l.ms > (reg.runbook_verified_ms ?? 0)) { first = first || l.ms; last = Math.max(last, l.ms); }
+      if (reg.open_verbs.includes(l.verb)) ops.push({ open: l });
+      if (reg.result_verbs.includes(l.verb)) {
+        ops.push({ result: l });
+        const op = failed(l) ? outputPath(l) : null;
+        if (op && probes < PROBES_MAX) {
+          probes++;
+          const t = await c.reader.probe({ path: op, roots: c.roots, tail: 64 * 1024 });
+          const fl = t.ok ? failLine(t.text ?? "") : null;
+          const subject = subjectOf(l);
+          if (fl) ops.push({ fail: { l, fkey: hash(`${subject}|${fl}`), subject, line: fl } });
+        }
+      }
+    }
+  }
+  if (reg.runbook_verified_ms !== null && reg.runbook_verified_ms >= last) { first = 0; last = 0; }
+  else if (reg.runbook_verified_ms !== null && first && reg.runbook_verified_ms >= first) first = last;
+
+  // apply in one transaction
+  const fresh: Array<{ fkey: string; subject: string; line: string }> = [];
+  let overflow = 0;
+  tx(c.db, () => {
+    const count = () => (c.db.prepare("SELECT COUNT(*) AS n FROM steward_pending WHERE key = ?").get(key) as { n: number }).n;
+    const ins = c.db.prepare(`INSERT OR IGNORE INTO steward_pending (key, req, kind, line_ms, evidence, subject) VALUES (?, ?, ?, ?, ?, ?)`);
+    let n = count();
+    for (const o of ops) {
+      if (o.open) { if (n < PENDING_MAX) n += Number(ins.run(key, o.open.req, "open", o.open.ms, JSON.stringify([o.open.req]), subjectOf(o.open)).changes); else overflow++; }
+      if (o.result) {
+        n -= Number(c.db.prepare("DELETE FROM steward_pending WHERE key = ? AND req = ? AND kind = 'open'").run(key, o.result.req).changes);
+        if (n < PENDING_MAX) n += Number(ins.run(key, o.result.req, "row", o.result.ms, JSON.stringify(evidenceOf(o.result)), subjectOf(o.result)).changes); else overflow++;
+      }
+      if (o.fail && Number(c.db.prepare("INSERT OR IGNORE INTO steward_fail (key, req, fkey, ms) VALUES (?, ?, ?, ?)").run(key, o.fail.l.req, o.fail.fkey, o.fail.l.ms).changes)) fresh.push(o.fail);
+    }
+    c.db.prepare(`INSERT INTO steward_log (key, regpath, offset, ino, change_first_ms, change_last_ms, updated_ms) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(key) DO UPDATE SET offset = excluded.offset, ino = excluded.ino, change_first_ms = excluded.change_first_ms,
+      change_last_ms = excluded.change_last_ms, updated_ms = excluded.updated_ms`).run(key, regpath, offset, r.ok ? r.ino : (row?.ino ?? null), first, last, now);
+    c.db.prepare("DELETE FROM steward_fail WHERE ms < ?").run(now - 7 * DAY);
+    c.db.prepare("DELETE FROM steward_pending WHERE key = ? AND line_ms < ?").run(key, now - DAY);
+  });
+  if (overflow && c.notifyOwner(`steward:overflow:${key}:${hourB}`, reg.lead_agent, 2, "Sentinel: steward backlog full",
+    `Sentinel: incident ${reg.id}: over ${PENDING_MAX} results or requests pending; newer ones are not tracked`,
+    `Incident ${reg.id}: Sentinel tracks at most ${PENDING_MAX} pending results and open requests; ${overflow} more were not tracked this tick.`)) out.ownerNotices++;
+
+  // 5. recurrence: one notice per registry per hour
+  for (const fr of fresh) {
+    const n = (c.db.prepare("SELECT COUNT(*) AS n FROM steward_fail WHERE key = ? AND fkey = ? AND ms > ?").get(key, fr.fkey, now - s.recurrenceHours * HOUR) as { n: number }).n;
+    if (n >= 2 && c.notifyOwner(`steward:rec:${key}:${hourB}`, reg.lead_agent, 2, "Sentinel: recurring failure",
+      `Sentinel: incident ${reg.id}: the same failure ${n}x in ${s.recurrenceHours} h`,
+      `Incident ${reg.id}: "${fr.subject || "(no subject)"}" failed the same way ${n} times in ${s.recurrenceHours} h. Failure line (digits masked): ${fr.line}`)) { out.recurrences++; break; }
+  }
+
+  // 2. results without a row: one aggregated wake, then one owner notice, per registry per hour
+  const pend = c.db.prepare("SELECT req, line_ms, evidence, stage FROM steward_pending WHERE key = ? AND kind = 'row' ORDER BY line_ms LIMIT ?").all(key, PENDING_MAX) as
+    Array<{ req: string; line_ms: number; evidence: string; stage: number }>;
+  if (pend.length) {
+    const t = await c.reader.probe({ path: reg.timeline, roots: c.roots, tail: 1024 * 1024 });
+    if (t.ok) {
+      const have = tokens(t.text ?? "");
+      const wake: string[] = [], owner: string[] = [];
+      tx(c.db, () => {
+        for (const pr of pend) {
+          let ev: string[] = [];
+          try { ev = JSON.parse(pr.evidence); } catch { ev = [pr.req]; }
+          if (ev.some((x) => have.has(x))) { c.db.prepare("DELETE FROM steward_pending WHERE key = ? AND req = ? AND kind = 'row'").run(key, pr.req); continue; }
+          const age = now - pr.line_ms;
+          if (pr.stage === 0 && age >= s.rowMin * MIN) wake.push(pr.req);
+          else if (pr.stage === 1 && age >= s.ownerMin * MIN) owner.push(pr.req);
+        }
+      });
+      if (wake.length && c.enqueueWake(`steward:row:${key}:${hourB}`, reg.lead_agent, rowPrompt(reg.id, wake, s.rowMin, reg.timeline, s.resume), "steward", 2)) {
+        out.rowWakes++;
+        tx(c.db, () => { for (const q of wake) c.db.prepare("UPDATE steward_pending SET stage = 1 WHERE key = ? AND req = ? AND kind = 'row'").run(key, q); });
+      }
+      if (owner.length && c.notifyOwner(`steward:rowowner:${key}:${hourB}`, reg.lead_agent, 2, "Sentinel: results not recorded",
+        `Sentinel: incident ${reg.id}: ${owner.length} runner result(s) have no timeline row after ${s.ownerMin} min`,
+        `Incident ${reg.id}: results ${list(owner)} are not in ${reg.timeline} after ${s.ownerMin} min; the lead was woken at ${s.rowMin} min.`)) {
+        out.ownerNotices++;
+        tx(c.db, () => { for (const q of owner) c.db.prepare("UPDATE steward_pending SET stage = 2 WHERE key = ? AND req = ? AND kind = 'row'").run(key, q); });
+      }
+    }
+  }
+
+  // 3. runbook older than the earliest unverified state change
+  if (first) {
+    const age = now - first;
+    if (age >= s.verifyMin * MIN && c.enqueueWake(`steward:verify:${key}:${first}`, reg.lead_agent, verifyPrompt(reg.id, first, reg.runbook_verified_ms, s.resume), "steward", 2)) out.verifyWakes++;
+    if (age >= 2 * s.verifyMin * MIN && c.notifyOwner(`steward:verifyowner:${key}:${first}`, reg.lead_agent, 2, "Sentinel: runbook not re-verified",
+      `Sentinel: incident ${reg.id}: runbook not re-verified ${2 * s.verifyMin} min after a state change`,
+      `Incident ${reg.id}: a state change at ${iso(first)} is newer than the runbook's last verification (${reg.runbook_verified_ms ? iso(reg.runbook_verified_ms) : "never"}).`)) out.ownerNotices++;
+  }
+
+  // 6. open requests that no armed expectation of the lead names (as a whole token)
+  const opens = c.db.prepare("SELECT req, line_ms FROM steward_pending WHERE key = ? AND kind = 'open' AND line_ms <= ? ORDER BY line_ms LIMIT ?")
+    .all(key, now - s.watchdogMin * MIN, PENDING_MAX) as Array<{ req: string; line_ms: number }>;
+  if (opens.length) {
+    const named = new Set<string>();
+    for (const a of c.db.prepare("SELECT check_json, fail_json FROM expectations WHERE owner = ? AND status = 'armed'").all(reg.lead_agent) as Array<{ check_json: string; fail_json: string | null }>) {
+      for (const j of [a.check_json, a.fail_json]) {
+        try { const ck = j ? JSON.parse(j) : null; for (const k of ["contains", "line_prefix"]) if (typeof ck?.[k] === "string") for (const t of tokens(ck[k])) named.add(t); } catch { /* not JSON */ }
+      }
+    }
+    const unwatched = opens.filter((o) => !named.has(o.req)).map((o) => o.req);
+    if (unwatched.length && c.enqueueWake(`steward:wd:${key}:${hourB}`, reg.lead_agent, watchdogPrompt(reg.id, unwatched, reg.log), "steward", 2)) out.watchdogWakes++;
+  }
+}
