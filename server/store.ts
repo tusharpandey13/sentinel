@@ -32,7 +32,8 @@ CREATE TABLE IF NOT EXISTS lineage (agent TEXT PRIMARY KEY, root TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS actions (
   id INTEGER PRIMARY KEY AUTOINCREMENT, dedupe TEXT UNIQUE, kind TEXT NOT NULL, cls TEXT NOT NULL, prio INTEGER NOT NULL,
   agent TEXT, source TEXT, ref TEXT, level INTEGER NOT NULL DEFAULT 1, text TEXT NOT NULL, status TEXT NOT NULL,
-  attempts INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, next_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, reason TEXT);
+  attempts INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, next_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL, reason TEXT,
+  try_ms INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS act_status ON actions(status, next_ms);
 CREATE TABLE IF NOT EXISTS perms (
   agent TEXT NOT NULL, perm TEXT NOT NULL, name TEXT, kind TEXT, title TEXT,
@@ -57,6 +58,9 @@ export function openDb(dir: string, name = "state-v2.sqlite"): DatabaseSync {
   db.exec("PRAGMA synchronous = NORMAL");
   db.exec("PRAGMA busy_timeout = 2000");
   db.exec(SCHEMA);
+  // try_ms: when the first failed send of a wake began (a send can fail after the message landed)
+  const cols = new Set((db.prepare("PRAGMA table_info(actions)").all() as Array<{ name: string }>).map((x) => x.name));
+  if (!cols.has("try_ms")) db.exec("ALTER TABLE actions ADD COLUMN try_ms INTEGER NOT NULL DEFAULT 0");
   for (const s of ["", "-wal", "-shm"]) { try { chmodSync(path + s, 0o600); } catch { /* not yet created */ } }
   return db;
 }

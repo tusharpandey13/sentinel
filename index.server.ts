@@ -20,7 +20,7 @@ import { WorkerReader } from "./server/reader.ts";
 import { cgroupMemRatio } from "./server/mem.ts";
 import { iso, oneLine, hash } from "./server/text.ts";
 
-const VERSION = "0.4.0";
+const VERSION = "0.4.1";
 
 function paseoHome(): string {
   const raw = process.env.PASEO_HOME ?? "~/.paseo";

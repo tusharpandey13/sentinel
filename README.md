@@ -94,7 +94,7 @@ The settings you are most likely to change:
 | `ownerDeskAgentId` | `""` | An agent whose timeline also gets a one-line, fixed-template notice. It is never prompted. |
 | `stewardRegistries` | `[]` | Steward registries to follow up (W5, see below): `{ "path": "/abs/registry.json", "lead": "<agent id>" }` each. |
 | `stewardResumeCommand` | `""` | Sent, followed by the registry id, to a lead whose hooks died with a daemon restart. Empty: no resume wakes. |
-| `stewardResumeAfterTriggeredReboot` | `false` | W6: after a reboot that the registry's log shows was requested, reopen each armed registry's closed lead with the resume command, once per boot; after any other reboot ask the owner to start it (see below). Needs `stewardResumeCommand`. |
+| `stewardResumeAfterTriggeredReboot` | `false` | W6: after a reboot that the registry's log shows was requested, reopen each armed registry's closed lead with the resume command, once per boot; after any other reboot ask the owner to start it; W6b: the same after a daemon restart during a release step (see below). Needs `stewardResumeCommand`. |
 | `enabled` | `true` | Master switch. |
 
 The full list, with bounds, is in [`server/settings.ts`](server/settings.ts).
@@ -135,7 +135,7 @@ The log has one event per line: `<ISO time> <request id> <verb> <payload>`. For 
 | The registry was armed before the daemon started, and the lead is idle | Wakes the lead with exactly `<stewardResumeCommand> <id>` on the first tick that has the daemon API (about a minute after a restart), once per boot. It goes alone and first: the lead's other wakes wait until after it |
 | A result line (`result_verbs`) whose request id, `output=` or `status=` file name does not appear in the timeline | Wakes the lead after `stewardRowMinutes`, then tells the owner after `stewardOwnerMinutes` |
 | A `state_markers` line newer than `runbook_verified_ms` | Wakes the lead after `stewardVerifyMinutes`, then tells the owner after twice that |
-| The lead is closed or gone while the registry is armed | Tells the owner once per boot. It never reopens the lead, except after a requested reboot (W6, below) |
+| The lead is closed or gone while the registry is armed | Tells the owner once per boot. It never reopens the lead, except after a requested reboot or daemon restart (W6 and W6b, below) |
 | The same subject fails twice with the same `FAIL:`/`REFUSED:` line in its output, within `stewardRecurrenceHours` | Tells the owner |
 | An open request (`open_verbs`) that no armed expectation of the lead names | Wakes the lead after `stewardWatchdogMinutes` |
 
@@ -150,6 +150,15 @@ A reboot closes every agent, including an incident lead, and W5 only tells the o
 - **Any other reboot** (no line, a line outside the window or from before `armed_ms`, the log unreadable): if the lead is closed, one level-2 owner notice, `Box rebooted unexpectedly: start the incident lead`, naming the registry, the lead and the command to run; audited as `steward.reboot_untriggered`. Nothing is reopened.
 - A lead that is idle, running or in error at that first look is recorded and handled as in W5; a closed registry is skipped. No other agent is ever reopened, and a second tick or a later daemon restart in the same kernel boot does not repeat the decision.
 
+### Resume after a requested daemon restart (W6b, same setting)
+
+A release step can restart the Paseo daemon without rebooting the kernel, which closes every agent just as a reboot does. With `stewardResumeAfterTriggeredReboot: true` and the kernel boot known, every daemon start that is not the first one within 30 minutes of the kernel boot is decided once per daemon boot and armed registry, on the first tick that knows the lead's status:
+
+- **Requested restart:** the registry's `log` has a `start run-step <step>` line for a release step (`IRswitch`, `IRfast` or `IR<name>back`, the constant `RELEASE_STEPS`), written before the daemon came up, at most 60 minutes before it (a release may back up for most of that first) and not before `armed_ms`. The step may still be running, or end after the daemon is back, with any `rc`; a step whose `end run-step` line is more than 5 minutes older than the daemon start had finished before the restart and is no evidence. If the lead is closed, Sentinel queues `<stewardResumeCommand> <id>` for exactly the bound lead, audits `steward.resume_after_restart` with the request id and the step, and delivers it as W6 does (no post-restart hold; memory guard and reopen cap apply). After it is sent, the owner gets one level-1 notice, `Paseo restarted (requested <req8>); lead <id8> resumed`.
+- **Any other restart** (no such line, a line outside the window or from before `armed_ms`, a step that had already ended, the log unreadable): audited as `steward.restart_untriggered` and handled as in W5, which tells the owner to reopen the lead and run the resume command. Nothing is reopened.
+- One resume per daemon boot and lead close, whichever of W5, W6 and W6b queues it first: while a resume of this boot is pending, or after it was sent and the lead has not been closed since, W5 queues no other (a close observed only after the resume was queued does not make a second one).
+- A resume whose send failed may still have landed (the daemon can take the message and reopen the lead, then the call fails, for example with "Daemon client closed"). Before a retry, Sentinel checks whether the lead started a turn after that send began; if so the resume counts as delivered (audited `wake.landed`, the resume notice is sent) and it is not sent again.
+
 ### Inspecting state
 
 The plugin exposes two RPCs: `sentinel.status` (version, settings, counts, last tick, push channel state) and `sentinel.list` (counts, or one agent's expectations when called with `{agent}`).
@@ -160,7 +169,7 @@ Its state is in `$PASEO_HOME/plugin-data/sentinel/`: `state-v2.sqlite`, an `audi
 Sentinel runs inside the daemon with the daemon user's rights, like every Paseo plugin. These are the rules it holds itself to:
 
 - It never answers a permission prompt and never runs a shell command.
-- It never reopens an agent that was closed or archived, with one opt-in exception: W6 reopens a steward registry's bound lead once after a reboot that the registry's log shows was requested. An archived owner's expectations are cancelled.
+- It never reopens an agent that was closed or archived, with one opt-in exception: W6 and W6b reopen a steward registry's bound lead once after a reboot or daemon restart that the registry's log shows was requested. An archived owner's expectations are cancelled.
 - Respawn is off by default. When it is on, an owner must be confirmed gone twice, two minutes apart; the replacement copies the owner's provider, mode (plan or default only), tool policy and labels, or Sentinel refuses and tells the owner.
 - Wake budgets belong to the agent lineage and the expectation name, so re-arming or a replacement agent never resets them.
 - Reopens and respawns are capped per hour and per day, held back after a daemon restart, and paused under memory pressure.
@@ -173,7 +182,7 @@ Sentinel runs inside the daemon with the daemon user's rights, like every Paseo 
 - Tools are injected only into interactive `claude` and `codex` sessions.
 - After a daemon restart Sentinel needs a daemon API handle. It gets one from the first hook, tool or RPC call, or by connecting itself after about a minute; self-connect works only when the daemon listens on a loopback TCP address.
 - Agents that run as the same OS user can edit the settings file and the `ntfy-url` file. Every settings change is audited with old and new hashes, and `sentinel.status` shows a hash of the push URL, but this is detection, not prevention.
-- The watchdog only reports agents that were closed; it never reopens them (W6 reopens only a steward lead, only after a requested reboot).
+- The watchdog only reports agents that were closed; it never reopens them (W6 and W6b reopen only a steward lead, only after a requested reboot or daemon restart).
 - Sentinel is not a scheduler. It checks conditions; it does not run steps.
 
 ## Development

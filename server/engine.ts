@@ -3,7 +3,8 @@
 // restart loses nothing. Hard rules:
 //   - never answers a permission, never runs a shell, never reads files on the main thread (reader.ts);
 //   - never restarts an agent the owner archived or closed; respawn is off by default and needs a confirmed "gone";
-//     the one exception (W6, off by default) is a steward lead closed by a reboot the runner log shows was requested;
+//     the one exception (W6/W6b, off by default) is a steward lead closed by a reboot or daemon restart that the runner
+//     log shows was requested;
 //   - the wake budget belongs to (root agent lineage, expectation name) and re-arming never resets it;
 //   - reopens and respawns are capped box-wide and held back under memory pressure and after a daemon restart;
 //   - push channels (ntfy, desk) carry fixed templates only (ids, names, counts); other agents' text stays local,
@@ -60,7 +61,7 @@ export type ExpRow = {
   check_json: string; fail_json: string | null; state_json: string; deadline_ms: number; retry_window_ms: number; retries: number; wakes: number;
   brief: string | null; pointers: string | null; on_met: string; notify_owner: number; status: string; observed: string | null; created_ms: number; updated_ms: number;
 };
-type ActRow = { id: number; dedupe: string; kind: string; cls: string; prio: number; agent: string | null; source: string | null; ref: string | null; level: number; text: string; status: string; attempts: number; created_ms: number; next_ms: number; reason: string | null };
+type ActRow = { id: number; dedupe: string; kind: string; cls: string; prio: number; agent: string | null; source: string | null; ref: string | null; level: number; text: string; status: string; attempts: number; created_ms: number; next_ms: number; reason: string | null; try_ms: number };
 type AgentRow = {
   agent: string; status: string | null; error_key: string | null; turn_before_ms: number; closed_ms: number; failed_turn: string | null; failed_ms: number; failed_start_ms: number; failed_msg: string | null;
   turnfail_wake_ms: number; woke_ms: number; alive_boot: string | null; closed_boot: string | null; archived_ms: number; notfound_ms: number;
@@ -552,7 +553,7 @@ export class Sentinel {
       // its other wakes wait until after it; when it is due, it goes alone and the rest follow on a later tick.
       const resumeAct = live.find((x) => isResumeCls(x.cls));
       if (!resumeAct) {
-        const pr = this.db.prepare("SELECT next_ms, created_ms FROM actions WHERE kind = 'wake' AND cls IN ('resume', 'resume_reboot') AND status = 'pending' AND agent = ?").get(agent) as { next_ms: number; created_ms: number } | undefined;
+        const pr = this.db.prepare("SELECT next_ms, created_ms FROM actions WHERE kind = 'wake' AND cls IN ('resume', 'resume_reboot', 'resume_restart') AND status = 'pending' AND agent = ?").get(agent) as { next_ms: number; created_ms: number } | undefined;
         if (pr && now - pr.created_ms < 10 * 60_000) { for (const x of live) this.setAct(x.id, "pending", "after_resume", now, Math.min(Math.max(pr.next_ms, now) + 60_000, pr.created_ms + 10 * 60_000)); continue; }
       } else if (live.length > 1) {
         for (const x of live) if (x !== resumeAct) this.setAct(x.id, "pending", "after_resume", now, now + 60_000);
@@ -561,9 +562,9 @@ export class Sentinel {
       const hasExp = live.some((x) => x.cls === "exp");
       const defer = (reason: string, ms: number) => { for (const x of live) this.setAct(x.id, "pending", reason, now, now + ms); out.deferred++; };
       const isResume = live.length === 1 && isResumeCls(live[0].cls);
-      // W6: the resume of a steward lead after a reboot the runner log shows was requested may reopen the closed lead
-      // lead of a configured registry (the steward binds it; checked again here, at the only place that reopens)
-      const rebootResume = isResume && live[0].cls === "resume_reboot" && s.stewardResumeAfterTriggeredReboot && s.stewardRegistries.some((r) => r.lead === agent);
+      // W6/W6b: the resume of a steward lead after a reboot or daemon restart the runner log shows was requested may
+      // reopen the closed lead of a configured registry (the steward binds it; checked again here, at the only place that reopens)
+      const rebootResume = isResume && (live[0].cls === "resume_reboot" || live[0].cls === "resume_restart") && s.stewardResumeAfterTriggeredReboot && s.stewardRegistries.some((r) => r.lead === agent);
       const cls = isResume ? "wake_resume" : hasExp ? "wake_exp" : "wake_watch";
       const clsMax = hasExp ? s.maxExpectationWakesPerHour : s.maxWatchdogWakesPerHour;
       const limited = isResume
@@ -591,6 +592,36 @@ export class Sentinel {
       const oldest = Math.min(...live.map((x) => x.created_ms));
       const tooLong = now - oldest > s.deferMaxMinutes * 60_000;
 
+      const delivered = (reopen: boolean, status: string, landed: boolean) => {
+        tx(this.db, () => {
+          if (isResume) this.rate("wake_resume", agent, now);
+          else { this.rate("wake", agent, now); this.rate(cls, null, now); this.rate("wake_root", root, now); }
+          if (reopen) this.rate("reopen", null, now);
+          this.db.prepare("UPDATE agents SET woke_ms = ? WHERE agent = ?").run(now, agent);
+          for (const x of live) this.setAct(x.id, "sent", landed ? "landed_on_failed_send" : reopen ? "reopened" : null, now);
+        });
+        this.audit.line({ event: landed ? "wake.landed" : reopen ? "wake.reopened" : "wake.sent", agent, actions: live.map((x) => x.dedupe), ...(landed ? { try_ms: live[0].try_ms } : {}) });
+        if (live[0].cls === "resume_reboot") {
+          const req = live[0].ref ?? "?";
+          this.audit.line({ event: "steward.resume_after_reboot", phase: "sent", agent, req, reopened: reopen, status });
+          this.notify(`rebootresumed:${agent}:${live[0].id}`, agent, "owner", 1, `Box rebooted (requested ${req8(req)}); lead ${shortId(agent)} resumed`,
+            `Box rebooted (requested ${req8(req)}); lead ${shortId(agent)} resumed`,
+            `The box rebooted after runner request ${req}. Sentinel ${reopen ? `reopened the ${status} lead ${agent}` : `sent lead ${agent}`} the steward resume command (once per boot; setting stewardResumeAfterTriggeredReboot).`, now);
+        } else if (live[0].cls === "resume_restart") {
+          const req = live[0].ref ?? "?";
+          this.audit.line({ event: "steward.resume_after_restart", phase: "sent", agent, req, reopened: reopen, status });
+          this.notify(`restartresumed:${agent}:${live[0].id}`, agent, "owner", 1, `Paseo restarted (requested ${req8(req)}); lead ${shortId(agent)} resumed`,
+            `Paseo restarted (requested ${req8(req)}); lead ${shortId(agent)} resumed`,
+            `The Paseo daemon restarted during runner request ${req}. Sentinel ${reopen ? `reopened the ${status} lead ${agent}` : `sent lead ${agent}`} the steward resume command (once per daemon boot; setting stewardResumeAfterTriggeredReboot).`, now);
+        } else if (reopen) this.notify(`reopened:${agent}:${live[0].id}`, agent, "owner", 1, "Sentinel: agent reopened",
+          `Sentinel reopened agent ${shortId(agent)} (it was in error) to deliver a wake`, `Agent ${agent} was in error; Sentinel sent it a wake, which restarts its session (reopen cap ${s.maxReopensPerHour}/h).`, now);
+        if (reopen) out.reopened++; else out.wakes++;
+      };
+      // A resume whose earlier send failed may still have landed (the send can fail after the daemon took the message,
+      // e.g. "Daemon client closed" while it reopened the closed lead): a turn of the agent since that send began is
+      // its delivery; sending it again would resume the lead twice. Exactly one resume per boot and close.
+      if (isResume && live[0].try_ms > 0 && this.agentRow(agent, now).turn_before_ms >= live[0].try_ms) { delivered(false, snap.status, true); continue; }
+
       if (snap.status === "running" || snap.status === "initializing") {
         // Never interrupt a turn: wait for the turn boundary, up to deferMaxMinutes.
         if (tooLong) {
@@ -604,7 +635,7 @@ export class Sentinel {
       }
 
       if (snap.status === "closed" && !rebootResume) {
-        // Sentinel never reopens a closed agent (W6 above is the one exception). Closed by a restart -> "paused"; else closed by the owner.
+        // Sentinel never reopens a closed agent (W6/W6b above are the one exception). Closed by a restart -> "paused"; else closed by the owner.
         const row = this.agentRow(agent, now);
         const byRestart = row.alive_boot !== null && row.alive_boot !== this.boot;
         for (const x of live) this.setAct(x.id, "notified", watchOnly ? "closed_watchdog" : byRestart ? "paused_by_restart" : "closed_by_owner", now);
@@ -631,26 +662,7 @@ export class Sentinel {
       }
       let sent = false;
       try { await api.send(agent, text); sent = true; } catch (e) { this.audit.line({ event: "wake.send_failed", agent, error: oneLine((e as Error)?.message, 160) }); }
-      if (sent) {
-        tx(this.db, () => {
-          if (isResume) this.rate("wake_resume", agent, now);
-          else { this.rate("wake", agent, now); this.rate(cls, null, now); this.rate("wake_root", root, now); }
-          if (reopen) this.rate("reopen", null, now);
-          this.db.prepare("UPDATE agents SET woke_ms = ? WHERE agent = ?").run(now, agent);
-          for (const x of live) this.setAct(x.id, "sent", reopen ? "reopened" : null, now);
-        });
-        this.audit.line({ event: reopen ? "wake.reopened" : "wake.sent", agent, actions: live.map((x) => x.dedupe) });
-        if (live[0].cls === "resume_reboot") {
-          const req = live[0].ref ?? "?";
-          this.audit.line({ event: "steward.resume_after_reboot", phase: "sent", agent, req, reopened: reopen, status: snap.status });
-          this.notify(`rebootresumed:${agent}:${live[0].id}`, agent, "owner", 1, `Box rebooted (requested ${req8(req)}); lead ${shortId(agent)} resumed`,
-            `Box rebooted (requested ${req8(req)}); lead ${shortId(agent)} resumed`,
-            `The box rebooted after runner request ${req}. Sentinel ${reopen ? `reopened the ${snap.status} lead ${agent}` : `sent lead ${agent}`} the steward resume command (once per boot; setting stewardResumeAfterTriggeredReboot).`, now);
-        } else if (reopen) this.notify(`reopened:${agent}:${live[0].id}`, agent, "owner", 1, "Sentinel: agent reopened",
-          `Sentinel reopened agent ${shortId(agent)} (it was in error) to deliver a wake`, `Agent ${agent} was in error; Sentinel sent it a wake, which restarts its session (reopen cap ${s.maxReopensPerHour}/h).`, now);
-        if (reopen) out.reopened++; else out.wakes++;
-        continue;
-      }
+      if (sent) { delivered(reopen, snap.status, false); continue; }
       // A failed send is never a reason to respawn (unsure). Retry, then tell the owner.
       const attempts = live[0].attempts + 1;
       if (attempts >= 3) {
@@ -658,7 +670,11 @@ export class Sentinel {
         this.notify(`wakefail:${agent}:${live[0].id}`, agent, "owner", 2, "Sentinel: could not wake",
           `Sentinel could not wake agent ${shortId(agent)} (send failed 3 times)`, `Sentinel could not deliver a wake to agent ${agent} (${snap.status}) after 3 attempts.`, now);
         out.failed++;
-      } else { for (const x of live) this.setAct(x.id, "pending", "send_failed", now, now + 2 * 60_000, attempts); out.deferred++; }
+      } else {
+        for (const x of live) this.setAct(x.id, "pending", "send_failed", now, now + 2 * 60_000, attempts);
+        this.db.prepare(`UPDATE actions SET try_ms = ? WHERE try_ms = 0 AND id IN (${live.map(() => "?").join(",")})`).run(now, ...live.map((x) => x.id));
+        out.deferred++;
+      }
     }
 
     // Notices: local channels always; push (ntfy, desk) within class budgets, approvals first.
@@ -878,7 +894,7 @@ export function bgLostPrompt(items: BgItem[], restart: boolean): string {
     `${fence("background tasks", bgLines(items))}\n\nCheck whether their work finished (outputs, status files). Re-run what is needed, in the background, or report what is lost.`;
 }
 
-const isResumeCls = (cls: string) => cls === "resume" || cls === "resume_reboot";
+const isResumeCls = (cls: string) => cls === "resume" || cls === "resume_reboot" || cls === "resume_restart";
 
 export function mergePrompts(texts: string[]): string {
   const shown = texts.slice(0, 5);

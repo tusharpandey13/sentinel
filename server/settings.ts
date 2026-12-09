@@ -56,7 +56,9 @@ export interface Settings {
   stewardResumeCommand: string;
   /** W6: after a kernel reboot that the runner log shows was requested (a "start reboot" or "end reboot rc=0" line at
    *  most 15 min before the kernel boot and after the registry was armed), reopen the closed lead of each armed
-   *  registry with the resume command, once per boot; any other reboot gets one owner notice. Off = W5 (never reopen). */
+   *  registry with the resume command, once per boot; any other reboot gets one owner notice. W6b, the same setting:
+   *  after a daemon restart without a kernel reboot, reopen it likewise when a release step (RELEASE_STEPS) started at
+   *  most 60 min before the daemon came up and after the registry was armed; otherwise W5. Off = W5 (never reopen). */
   stewardResumeAfterTriggeredReboot: boolean;
   stewardRowMinutes: number;
   stewardOwnerMinutes: number;
