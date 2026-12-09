@@ -65,6 +65,11 @@ export interface Settings {
   stewardVerifyMinutes: number;
   stewardWatchdogMinutes: number;
   stewardRecurrenceHours: number;
+  /** W7: a timed wake not delivered this long after its time (the daemon was down, the target busy or held back) is
+   *  not delivered late; the owner is told. A wake's own expires_after overrides it. */
+  timedWakeGraceMinutes: number;
+  /** W7: timed wakes delivered per hour, box-wide (the per-agent cap maxWakesPerAgentPerHour applies too). */
+  maxTimedWakesPerHour: number;
 }
 
 export const DEFAULTS: Settings = {
@@ -112,6 +117,8 @@ export const DEFAULTS: Settings = {
   stewardVerifyMinutes: 20,
   stewardWatchdogMinutes: 5,
   stewardRecurrenceHours: 24,
+  timedWakeGraceMinutes: 120,
+  maxTimedWakesPerHour: 20,
 };
 
 const clamp = (v: unknown, lo: number, hi: number, d: number) => {
@@ -179,5 +186,7 @@ export function normalizeSettings(raw: unknown): Settings {
     stewardVerifyMinutes: clamp(r.stewardVerifyMinutes, 2, 24 * 60, D.stewardVerifyMinutes),
     stewardWatchdogMinutes: clamp(r.stewardWatchdogMinutes, 1, 120, D.stewardWatchdogMinutes),
     stewardRecurrenceHours: clamp(r.stewardRecurrenceHours, 1, 168, D.stewardRecurrenceHours),
+    timedWakeGraceMinutes: clamp(r.timedWakeGraceMinutes, 5, 24 * 60, D.timedWakeGraceMinutes),
+    maxTimedWakesPerHour: clamp(r.maxTimedWakesPerHour, 1, 100, D.maxTimedWakesPerHour),
   };
 }

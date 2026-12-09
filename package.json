@@ -1,6 +1,6 @@
 {
   "name": "paseo-sentinel",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
   "description": "Sentinel: durable expectations and an agent watchdog for Paseo.",

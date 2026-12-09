@@ -1,6 +1,6 @@
-// Sentinel: agents never just sit. Durable expectations with deadlines that wake the owning agent, and a watchdog
-// that reminds the owner of unanswered approvals and wakes agents after errors, failed turns and background tasks
-// lost with their session.
+// Sentinel: agents never just sit. Durable expectations with deadlines that wake the owning agent, durable one-shot
+// timed wakes of a named agent (W7), and a watchdog that reminds the owner of unanswered approvals and wakes agents
+// after errors, failed turns and background tasks lost with their session.
 // Never runs a shell command, never answers a permission, rate-limits every effect, audits every decision.
 // Availability: the only waiting hook is agent.open.before, and it is synchronous, cannot throw, and never touches
 // tick state; all file I/O runs in a worker thread with a deadline (server/reader.ts), so nothing an agent puts in
@@ -11,16 +11,16 @@ import { z } from "zod";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { openDb, ensureDir, AuditLog } from "./server/store.ts";
-import { Sentinel, type ExpRow, type Owner } from "./server/engine.ts";
+import { Sentinel, TIMED_PROMPT_MAX, type ExpRow, type Owner, type TimedRow } from "./server/engine.ts";
 import { normalizeSettings } from "./server/settings.ts";
 import { describe, type Check } from "./server/checks.ts";
 import { ntfyPusher, readNtfyUrl } from "./server/ntfy.ts";
 import { adapt, selfConnect, ownerRespawnCfg, daemonListen, daemonBootKey, kernelBoot } from "./server/paseo.ts";
 import { WorkerReader } from "./server/reader.ts";
 import { cgroupMemRatio } from "./server/mem.ts";
-import { iso, oneLine, hash } from "./server/text.ts";
+import { iso, oneLine, hash, shortId } from "./server/text.ts";
 
-const VERSION = "0.4.1";
+const VERSION = "0.5.0";
 
 function paseoHome(): string {
   const raw = process.env.PASEO_HOME ?? "~/.paseo";
@@ -41,6 +41,11 @@ function rowLine(r: ExpRow): string {
   let check = "?";
   try { check = describe(JSON.parse(r.check_json) as Check); } catch { /* keep ? */ }
   return `${r.name} [${r.status}] deadline ${iso(r.deadline_ms)}, wakes ${r.wakes}/${r.retries}; ${check}${r.observed ? `; last seen: ${oneLine(r.observed, 120)}` : ""}`;
+}
+
+function timedLine(t: TimedRow): string {
+  const who = t.target === t.caller ? "yourself" : `agent ${t.target}`;
+  return `wake ${t.name} [${t.status}${t.reason ? `: ${t.reason}` : ""}] ${who} at ${iso(t.at_ms)} (${t.behavior}, not after ${iso(t.expires_ms)}), prompt sha256 ${t.prompt_sha}`;
 }
 
 export default function contribute(server: PluginServerContext) {
@@ -159,16 +164,51 @@ export default function contribute(server: PluginServerContext) {
       },
     }),
     defineAgentTool({
+      name: "wake_at",
+      description:
+        "Schedule a one-shot wake: at the given time Sentinel sends `prompt` to an agent (Sentinel; survives daemon restarts and reboots). " +
+        "agent: the agent id to wake (default: you). You may wake another agent only if it exists and is not archived. " +
+        "at: ISO time or '90m'/'2h'/'1d' (30 s to 14 days ahead). prompt: up to 8 KB; to yourself it arrives verbatim (it may be a slash command), " +
+        "to another agent after one line naming you. behavior 'queue' (default) waits until the agent is idle; 'steer' sends even while it runs. " +
+        "name is unique among your timed wakes; the same name replaces a pending one. expires_after (default 2h, '1m'..'24h'): not delivered later than this after `at` " +
+        "(for example if the daemon was down); the owner is told instead. Sentinel never reopens a closed or archived agent: the owner is told. " +
+        "List with expect_list, cancel with expect_done.",
+      input: z.object({
+        name: z.string().min(1).max(64), at: z.string().min(2).max(40), prompt: z.string().min(1).max(TIMED_PROMPT_MAX),
+        agent: z.string().min(1).max(64).optional(), behavior: z.enum(["queue", "steer"]).optional(), expires_after: z.string().max(10).optional(),
+      }).strict(),
+      async execute(input, ctx) {
+        capture(ctx);
+        await applySettings();
+        const p = (ctx as { paseo?: unknown }).paseo ?? api;
+        const r = await engine.wakeAt(ctx.agent.id, input as never, p ? (id) => adapt(p).getAgent(id) : null);
+        return r.ok
+          ? text(`timed wake ${input.name} (${r.id}) for ${r.target === ctx.agent.id ? "you" : `agent ${shortId(r.target)}`} at ${r.at}, ${r.behavior}, not after ${r.expires}${r.replaced ? ", replaced the earlier one" : ""}`)
+          : text(r.reason, true);
+      },
+    }),
+    defineAgentTool({
       name: "expect_done",
-      description: "Close one of your Sentinel expectations by name once it is handled (outcome 'done', or 'cancelled' if it no longer applies). Pending wakes for it are dropped. It does not reset the wake budget.",
+      description: "Close one of your Sentinel expectations by name once it is handled (outcome 'done', or 'cancelled' if it no longer applies), or cancel your timed wake (wake_at) of that name. Pending wakes for it are dropped. It does not reset the wake budget.",
       input: z.object({ name: z.string().min(1).max(64), outcome: z.enum(["done", "cancelled"]).optional() }).strict(),
-      async execute({ name, outcome }, ctx) { capture(ctx); const r = engine.expectDone(ctx.agent.id, name, outcome); return r.ok ? text(`closed ${name}`) : text(r.reason ?? "failed", true); },
+      async execute({ name, outcome }, ctx) {
+        capture(ctx);
+        const timed = engine.timedCancel(ctx.agent.id, name);
+        const r = engine.expectDone(ctx.agent.id, name, outcome);
+        if (timed && r.ok) return text(`closed ${name}; cancelled the timed wake ${name}`);
+        if (timed) return text(`cancelled the timed wake ${name}`);
+        return r.ok ? text(`closed ${name}`) : text("no armed expectation or pending timed wake with that name is yours", true);
+      },
     }),
     defineAgentTool({
       name: "expect_list",
-      description: "Your Sentinel expectations: armed ones and those that ended in the last 24 h, with status, deadline, wakes used and what Sentinel last observed.",
+      description: "Your Sentinel expectations and timed wakes: pending ones and those that ended in the last 24 h, with status, deadline or time, wakes used and what Sentinel last observed.",
       input: z.object({}).strict(),
-      async execute(_i, ctx) { capture(ctx); const rows = engine.expectList(ctx.agent.id); return text(rows.length ? rows.map(rowLine).join("\n") : "no expectations"); },
+      async execute(_i, ctx) {
+        capture(ctx);
+        const lines = [...engine.expectList(ctx.agent.id).map(rowLine), ...engine.timedList(ctx.agent.id).map(timedLine)];
+        return text(lines.length ? lines.join("\n") : "no expectations or timed wakes");
+      },
     }),
   ];
   // The one waiting hook: synchronous, cannot throw, no I/O. On any problem the request passes unchanged.
@@ -189,7 +229,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(defineRpc({ name: "sentinel.list", input: z.object({ agent: z.string().max(64).optional() }).strict(), output: z.record(z.string(), z.unknown()) }), async ({ agent }, ctx) => {
     capture(ctx);
     if (!agent) return { counts: engine.counts() };
-    return { rows: engine.expectList(agent).map((r) => ({ id: r.id, name: r.name, status: r.status, line: rowLine(r) })) };
+    return { rows: engine.expectList(agent).map((r) => ({ id: r.id, name: r.name, status: r.status, line: rowLine(r) })), timed: engine.timedList(agent).map((t) => ({ id: t.id, name: t.name, status: t.status, line: timedLine(t) })) };
   });
 
   if (TEST_HOOKS) {

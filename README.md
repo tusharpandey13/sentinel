@@ -1,9 +1,10 @@
 # Sentinel
 
 Sentinel is a plugin for the Paseo agent daemon that keeps coding agents from silently stalling.
-It has two parts.
+It has three parts.
 
 - **Expectations.** An agent registers something that must happen by a deadline ("this status file says PASS within 2 h"). If the deadline passes, Sentinel wakes that agent with a self-contained prompt. Expectations live in SQLite and survive daemon restarts and the end of the agent's session.
+- **Timed wakes.** An agent schedules a one-shot prompt for itself or another agent at a time ("at 06:00, wake agent X with this prompt"). Timed wakes live in the same SQLite file and are delivered once, also after a daemon restart or a reboot.
 - **Watchdog.** Every tick Sentinel looks at all agents. It reminds the owner of permission prompts that have waited too long, and wakes an agent once after an error, a failed turn, or background tasks that were lost with the session.
 
 Sentinel never answers a permission prompt, never runs a shell command, and rate-limits every action it takes.
@@ -31,14 +32,15 @@ Check that it is up with `paseo plugin logs sentinel`; its startup line reports 
 
 ## Agent tools
 
-Sentinel adds three tools to interactive Claude and Codex sessions.
+Sentinel adds four tools to interactive Claude and Codex sessions.
 An agent with the label `plugin-tools/enabled=false` does not get them, and the `injectTools` setting turns injection off entirely.
 
 | Tool | What it does |
 |---|---|
 | `expect` | Arm an expectation: `name`, `check`, `deadline`, and optional `fail_check`, `on_miss` and `on_met`. Re-arming the same name replaces the armed one. |
-| `expect_done` | Close an expectation by name with outcome `done` or `cancelled`. Pending wakes for it are dropped. |
-| `expect_list` | List the agent's armed expectations and those that ended in the last 24 h, with what Sentinel last observed. |
+| `expect_done` | Close an expectation by name with outcome `done` or `cancelled`, or cancel the agent's timed wake of that name. Pending wakes for it are dropped. |
+| `expect_list` | List the agent's armed expectations and timed wakes, and those that ended in the last 24 h, with what Sentinel last observed. |
+| `wake_at` | Schedule a timed wake: `name`, `at`, `prompt`, and optional `agent`, `behavior` and `expires_after` (see [Timed wakes](#timed-wakes-w7)). |
 
 Checks are declarative. There is no command check and no regex.
 
@@ -68,6 +70,34 @@ Example call:
 }
 ```
 
+## Timed wakes (W7)
+
+`wake_at` schedules one prompt for one agent at one time.
+
+| Field | Meaning |
+|---|---|
+| `name` | Unique among the caller's pending timed wakes. The same name replaces a pending wake that has not fired yet. |
+| `at` | An ISO timestamp or a duration such as `90m`, `2h` or `1d`; from 30 s to 14 days ahead. |
+| `prompt` | Up to 8 KB of UTF-8 text (8192 bytes); control and invisible characters are removed. To the caller itself it arrives verbatim, so it can be a slash command. To another agent it arrives after one line, `[sentinel] Timed wake "<name>" from agent <caller> (...)`. |
+| `agent` | The agent to wake; default the caller. Another agent may be named only if Sentinel can look it up now and it is not archived, and not labelled `sentinel=off`. |
+| `behavior` | `queue` (default): wait until the agent is idle, never interrupting a turn. `steer`: send even while the agent runs. |
+| `expires_after` | `1m` to `24h`, default `timedWakeGraceMinutes` (2 h). A wake not delivered this long after `at` is never delivered late; the owner is told. |
+
+Example call:
+
+```json
+{ "name": "morning-check", "agent": "<agent id>", "at": "2026-12-10T06:00:00+05:30", "prompt": "Check last night's build status and report.", "expires_after": "1h" }
+```
+
+How delivery works:
+
+- When `at` passes, the next tick moves the wake into the same outbox as other wakes, in one transaction, so a restart never fires it twice. It is delivered alone, never merged with other wakes.
+- **Daemon down at `at`:** the next boot delivers it if it is still within `expires_after`. Otherwise the owner gets one level-2 notice, `Timed wake for <id8> missed (due <time>; Sentinel was not running)`, and the wake is marked missed.
+- **Closed or archived target:** Sentinel never reopens it. If the owner or a tool closed it, the owner gets one notice, `Timed wake for <id8> not delivered: agent closed` (or `agent archived`), and the wake fails. If the daemon restart closed it, Sentinel waits until the wake expires for someone to reopen the agent. If no one does, the owner gets the same closed notice.
+- **Other limits:** an agent in error is reopened only through the reopen gate, as with other wakes (post-restart hold, memory guard, `maxReopensPerHour`). Every timed wake waits while the memory guard is tripped and counts against `maxWakesPerAgentPerHour` and `maxTimedWakesPerHour`. A pending steward resume for the same agent goes first. A wake that cannot be delivered before it expires (agent busy, rate limit, memory guard) produces one owner notice naming the reason.
+- **Exactly once:** the start of the first send is recorded before the send. If a send fails, or the daemon dies during it, and the target has started a turn since that send began, the wake counts as delivered (audited `wake.landed`) and is not sent again. A send that really failed is retried twice.
+- **Audit and privacy:** every arm, fire, send, failure, miss and cancel is a `timed.*` line in `audit.jsonl` with the caller, the target, the times and the first 16 hex digits of the prompt's SHA-256, never the prompt itself. Owner notices and pushes never carry the prompt. The prompt stays in `state-v2.sqlite` only while the wake may still be sent.
+
 ## Configuration
 
 Settings live in `$PASEO_HOME/plugin-settings/sentinel/sentinel.json` and are re-read on every tick.
@@ -92,6 +122,8 @@ The settings you are most likely to change:
 | `reopenHoldMinutes` | `10` | No reopens or respawns for this long after a daemon restart. |
 | `memoryGuardPercent` | `80` | No reopens or respawns while the daemon's cgroup working set is at or above this share of `memory.max`. |
 | `ownerDeskAgentId` | `""` | An agent whose timeline also gets a one-line, fixed-template notice. It is never prompted. |
+| `timedWakeGraceMinutes` | `120` | Default `expires_after` of a timed wake (5 to 1440). |
+| `maxTimedWakesPerHour` | `20` | Timed wakes delivered per hour, host-wide (1 to 100). |
 | `stewardRegistries` | `[]` | Steward registries to follow up (W5, see below): `{ "path": "/abs/registry.json", "lead": "<agent id>" }` each. |
 | `stewardResumeCommand` | `""` | Sent, followed by the registry id, to a lead whose hooks died with a daemon restart. Empty: no resume wakes. |
 | `stewardResumeAfterTriggeredReboot` | `false` | W6: after a reboot that the registry's log shows was requested, reopen each armed registry's closed lead with the resume command, once per boot; after any other reboot ask the owner to start it; W6b: the same after a daemon restart during a release step (see below). Needs `stewardResumeCommand`. |
@@ -162,6 +194,7 @@ A release step can restart the Paseo daemon without rebooting the kernel, which 
 ### Inspecting state
 
 The plugin exposes two RPCs: `sentinel.status` (version, settings, counts, last tick, push channel state) and `sentinel.list` (counts, or one agent's expectations when called with `{agent}`).
+`sentinel.list` with `{agent}` also returns that agent's timed wakes (without the prompt).
 Its state is in `$PASEO_HOME/plugin-data/sentinel/`: `state-v2.sqlite`, an `audit.jsonl` decision log and a `notices.jsonl` spool, all mode 0600.
 
 ## Safety model
@@ -169,7 +202,7 @@ Its state is in `$PASEO_HOME/plugin-data/sentinel/`: `state-v2.sqlite`, an `audi
 Sentinel runs inside the daemon with the daemon user's rights, like every Paseo plugin. These are the rules it holds itself to:
 
 - It never answers a permission prompt and never runs a shell command.
-- It never reopens an agent that was closed or archived, with one opt-in exception: W6 and W6b reopen a steward registry's bound lead once after a reboot or daemon restart that the registry's log shows was requested. An archived owner's expectations are cancelled.
+- It never reopens an agent that was closed or archived (timed wakes included), with one opt-in exception: W6 and W6b reopen a steward registry's bound lead once after a reboot or daemon restart that the registry's log shows was requested. An archived owner's expectations are cancelled.
 - Respawn is off by default. When it is on, an owner must be confirmed gone twice, two minutes apart; the replacement copies the owner's provider, mode (plan or default only), tool policy and labels, or Sentinel refuses and tells the owner.
 - Wake budgets belong to the agent lineage and the expectation name, so re-arming or a replacement agent never resets them.
 - Reopens and respawns are capped per hour and per day, held back after a daemon restart, and paused under memory pressure.
@@ -183,7 +216,7 @@ Sentinel runs inside the daemon with the daemon user's rights, like every Paseo 
 - After a daemon restart Sentinel needs a daemon API handle. It gets one from the first hook, tool or RPC call, or by connecting itself after about a minute; self-connect works only when the daemon listens on a loopback TCP address.
 - Agents that run as the same OS user can edit the settings file and the `ntfy-url` file. Every settings change is audited with old and new hashes, and `sentinel.status` shows a hash of the push URL, but this is detection, not prevention.
 - The watchdog only reports agents that were closed; it never reopens them (W6 and W6b reopen only a steward lead, only after a requested reboot or daemon restart).
-- Sentinel is not a scheduler. It checks conditions; it does not run steps.
+- Sentinel is not a general scheduler. Timed wakes are one-shot prompts to agents, with no repetition; Sentinel never runs steps or commands itself.
 
 ## Development
 

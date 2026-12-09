@@ -48,6 +48,12 @@ CREATE TABLE IF NOT EXISTS agents (
   bg_json TEXT, bg_boot TEXT, updated_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS rate (ts_ms INTEGER NOT NULL, kind TEXT NOT NULL, agent TEXT);
 CREATE INDEX IF NOT EXISTS rate_ts ON rate(ts_ms);
+CREATE TABLE IF NOT EXISTS timed (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, caller TEXT NOT NULL, target TEXT NOT NULL, at_ms INTEGER NOT NULL,
+  expires_ms INTEGER NOT NULL, behavior TEXT NOT NULL, prompt TEXT NOT NULL, prompt_sha TEXT NOT NULL,
+  status TEXT NOT NULL, reason TEXT, fired_ms INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS timed_due ON timed(status, at_ms);
+CREATE INDEX IF NOT EXISTS timed_caller ON timed(caller, name);
 `;
 
 export function openDb(dir: string, name = "state-v2.sqlite"): DatabaseSync {

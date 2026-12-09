@@ -8,9 +8,12 @@
 //   - the wake budget belongs to (root agent lineage, expectation name) and re-arming never resets it;
 //   - reopens and respawns are capped box-wide and held back under memory pressure and after a daemon restart;
 //   - push channels (ntfy, desk) carry fixed templates only (ids, names, counts); other agents' text stays local,
-//     redacted and fenced.
+//     redacted and fenced;
+//   - W7 timed wakes are delivered at most once: queued in the same transaction that fires them, a send stamps its
+//     start first, and a send that failed after the target started a turn is never repeated. A timed wake's prompt
+//     is never audited or pushed (its sha256 is).
 import type { DatabaseSync } from "node:sqlite";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 import { validateCheck, initState, evaluate, describe, type Check, type CheckState, type AgentStatusName } from "./checks.ts";
 import { parseDeadline, parseDuration, clean, oneLine, fence, iso, ago, hash, redact, shortId } from "./text.ts";
 import { DEFAULTS, type Settings } from "./settings.ts";
@@ -61,6 +64,12 @@ export type ExpRow = {
   check_json: string; fail_json: string | null; state_json: string; deadline_ms: number; retry_window_ms: number; retries: number; wakes: number;
   brief: string | null; pointers: string | null; on_met: string; notify_owner: number; status: string; observed: string | null; created_ms: number; updated_ms: number;
 };
+/** W7: a one-shot wake of a named agent at a time, with a prompt. */
+export interface WakeAtInput { name: string; at: string; prompt: string; agent?: string; behavior?: "queue" | "steer"; expires_after?: string }
+export type TimedRow = {
+  id: string; name: string; caller: string; target: string; at_ms: number; expires_ms: number; behavior: string; prompt: string; prompt_sha: string;
+  status: string; reason: string | null; fired_ms: number; created_ms: number; updated_ms: number;
+};
 type ActRow = { id: number; dedupe: string; kind: string; cls: string; prio: number; agent: string | null; source: string | null; ref: string | null; level: number; text: string; status: string; attempts: number; created_ms: number; next_ms: number; reason: string | null; try_ms: number };
 type AgentRow = {
   agent: string; status: string | null; error_key: string | null; turn_before_ms: number; closed_ms: number; failed_turn: string | null; failed_ms: number; failed_start_ms: number; failed_msg: string | null;
@@ -75,6 +84,10 @@ const MAX_DEADLINE_MS = 14 * 86_400_000;
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
 const READ_BYTES_PER_TICK = 8 * 1024 * 1024;
+/** W7: a timed wake's prompt, in UTF-8 bytes. */
+export const TIMED_PROMPT_MAX = 8192;
+const TIMED_PER_CALLER = 20;
+const TIMED_TOTAL = 200;
 const GONE_CONFIRM_MS = 2 * 60_000;
 const FAILED_TURN_BACKOFF_MS = 6 * HOUR;
 /** Respawns run only in these modes; anything else (bypassPermissions, acceptEdits, auto, full-access) is refused. */
@@ -193,6 +206,81 @@ export class Sentinel {
     return this.db.prepare("SELECT * FROM expectations WHERE owner = ? AND (status = 'armed' OR updated_ms > ?) ORDER BY created_ms DESC LIMIT 40").all(ownerId, now - DAY) as ExpRow[];
   }
 
+  // ---------------------------------------------------------------- W7: timed wakes (agent tools)
+
+  /** Arm a one-shot wake of `agent` (default: the caller) at `at` with `prompt`. A caller may target another agent
+   *  only when Sentinel can see it and it is not archived (nor opted out); `lookup` is the daemon's agent lookup. */
+  async wakeAt(caller: string, input: WakeAtInput, lookup: ((id: string) => Promise<AgentLookup>) | null, now = Date.now()):
+    Promise<{ ok: true; id: string; target: string; at: string; expires: string; behavior: string; replaced: boolean } | { ok: false; reason: string }> {
+    const s = this.settings;
+    if (!AGENT_ID_RE.test(caller)) return { ok: false, reason: "bad caller" };
+    if (typeof input.name !== "string" || !NAME_RE.test(input.name)) return { ok: false, reason: "name: 1..64 chars, letters, digits and . _ : / -, starting with a letter or digit" };
+    const target = input.agent === undefined || input.agent === null || input.agent === "" ? caller : input.agent;
+    if (typeof target !== "string" || !AGENT_ID_RE.test(target)) return { ok: false, reason: "agent: an agent id (letters, digits, _ and -), or leave it out to wake yourself" };
+    const at = typeof input.at === "string" ? parseDeadline(input.at.trim(), now) : null;
+    if (at === null) return { ok: false, reason: 'at: an ISO time ("2026-12-09T07:00:00+05:30") or a duration from now ("90m", "2h", "1d")' };
+    if (at <= now + 30_000) return { ok: false, reason: "at must be at least 30 s in the future" };
+    if (at - now > MAX_DEADLINE_MS) return { ok: false, reason: "at most 14 days ahead" };
+    const behavior = input.behavior ?? "queue";
+    if (behavior !== "queue" && behavior !== "steer") return { ok: false, reason: 'behavior: "queue" (wait until the agent is idle, the default) or "steer" (send even while it runs)' };
+    const window = input.expires_after === undefined || input.expires_after === null ? s.timedWakeGraceMinutes * 60_000 : typeof input.expires_after === "string" ? parseDuration(input.expires_after) : null;
+    if (window === null || window < 60_000 || window > DAY) return { ok: false, reason: 'expires_after: a duration from "1m" to "24h"' };
+    if (typeof input.prompt !== "string") return { ok: false, reason: "prompt: text" };
+    const bytes = Buffer.byteLength(input.prompt, "utf8");
+    if (bytes > TIMED_PROMPT_MAX) return { ok: false, reason: `prompt: at most ${TIMED_PROMPT_MAX} bytes (UTF-8); this one has ${bytes}` };
+    const prompt = clean(input.prompt, TIMED_PROMPT_MAX);
+    if (!prompt.trim()) return { ok: false, reason: "prompt: empty" };
+
+    if (target !== caller) {
+      const local = this.db.prepare("SELECT archived_ms FROM agents WHERE agent = ?").get(target) as { archived_ms: number } | undefined;
+      if (local && local.archived_ms > 0) return { ok: false, reason: `agent ${target} is archived; Sentinel never wakes an archived agent` };
+      if (!lookup) return { ok: false, reason: "Sentinel cannot look up the target agent right now; try again in a minute" };
+      const look = await lookup(target);
+      if (look.kind === "error") return { ok: false, reason: "could not look up the target agent; try again" };
+      if (look.kind === "notFound") return { ok: false, reason: `no agent ${target}` };
+      if (look.agent.archivedAt) { this.onArchive(target, now); return { ok: false, reason: `agent ${target} is archived; Sentinel never wakes an archived agent` }; }
+      if (this.optedOut(look.agent)) return { ok: false, reason: `agent ${target} is labelled ${s.optOutLabel}=off; other agents may not wake it` };
+    }
+    const sha = createHash("sha256").update(prompt).digest("hex").slice(0, 16);
+
+    return tx(this.db, () => {
+      const busy = this.db.prepare("SELECT id FROM timed WHERE caller = ? AND name = ? AND status = 'queued'").get(caller, input.name) as { id: string } | undefined;
+      if (busy) return { ok: false as const, reason: `timed wake "${input.name}" is being delivered now; use another name, or cancel it with expect_done` };
+      const existing = this.db.prepare("SELECT id FROM timed WHERE caller = ? AND name = ? AND status = 'armed'").get(caller, input.name) as { id: string } | undefined;
+      if (!existing) {
+        const n = (this.db.prepare("SELECT COUNT(*) AS n FROM timed WHERE caller = ? AND status IN ('armed','queued')").get(caller) as { n: number }).n;
+        if (n >= TIMED_PER_CALLER) return { ok: false as const, reason: `you have ${n} timed wakes (max ${TIMED_PER_CALLER}); cancel some with expect_done` };
+        const total = (this.db.prepare("SELECT COUNT(*) AS n FROM timed WHERE status IN ('armed','queued')").get() as { n: number }).n;
+        if (total >= TIMED_TOTAL) return { ok: false as const, reason: `Sentinel holds ${total} timed wakes box-wide (max ${TIMED_TOTAL}); try later` };
+      } else {
+        this.db.prepare("UPDATE timed SET status = 'replaced', prompt = '', updated_ms = ? WHERE id = ?").run(now, existing.id);
+      }
+      const id = "tw_" + randomBytes(6).toString("hex");
+      this.db.prepare(`INSERT INTO timed (id, name, caller, target, at_ms, expires_ms, behavior, prompt, prompt_sha, status, reason, fired_ms, created_ms, updated_ms)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'armed', NULL, 0, ?, ?)`).run(id, input.name, caller, target, at, at + window, behavior, prompt, sha, now, now);
+      this.audit.line({ event: "timed.armed", id, caller, target, name: input.name, at: iso(at), expires: iso(at + window), behavior, prompt_sha256: sha, prompt_bytes: bytes, replaced: existing?.id ?? null });
+      return { ok: true as const, id, target, at: iso(at), expires: iso(at + window), behavior, replaced: !!existing };
+    });
+  }
+
+  /** Cancel the caller's timed wake by name (armed, or fired and not yet delivered). */
+  timedCancel(caller: string, name: string, now = Date.now()): number {
+    return tx(this.db, () => {
+      const rows = this.db.prepare("SELECT id, target, prompt_sha FROM timed WHERE caller = ? AND name = ? AND status IN ('armed','queued')").all(caller, name) as Array<{ id: string; target: string; prompt_sha: string }>;
+      for (const r of rows) {
+        this.db.prepare("UPDATE timed SET status = 'cancelled', reason = 'expect_done', prompt = '', updated_ms = ? WHERE id = ?").run(now, r.id);
+        this.db.prepare("UPDATE actions SET status = 'dropped', reason = 'cancelled', text = '', updated_ms = ? WHERE kind = 'wake' AND cls = 'timed' AND ref = ? AND status = 'pending'").run(now, r.id);
+        this.audit.line({ event: "timed.cancelled", id: r.id, caller, target: r.target, name, prompt_sha256: r.prompt_sha });
+      }
+      return rows.length;
+    });
+  }
+
+  /** The caller's timed wakes: pending ones and those that ended in the last 24 h (the prompt is not listed). */
+  timedList(caller: string, now = Date.now()): TimedRow[] {
+    return this.db.prepare("SELECT * FROM timed WHERE caller = ? AND (status IN ('armed','queued') OR updated_ms > ?) ORDER BY at_ms ASC LIMIT 40").all(caller, now - DAY) as TimedRow[];
+  }
+
   // ---------------------------------------------------------------- hook events (cheap SQLite writes only)
 
   private agentRow(id: string, now: number): AgentRow {
@@ -275,11 +363,16 @@ export class Sentinel {
       this.db.prepare("DELETE FROM rate WHERE ts_ms < ?").run(now - 2 * DAY);
       this.db.prepare("DELETE FROM actions WHERE status NOT IN ('pending','creating') AND updated_ms < ?").run(now - 30 * DAY);
       this.db.prepare("DELETE FROM expectations WHERE status != 'armed' AND updated_ms < ?").run(now - 30 * DAY);
+      this.db.prepare("DELETE FROM timed WHERE status NOT IN ('armed','queued') AND updated_ms < ?").run(now - 30 * DAY);
+      // A timed wake's prompt is kept only while it may still be sent.
+      this.db.prepare("UPDATE timed SET prompt = '' WHERE status NOT IN ('armed','queued') AND prompt != ''").run();
+      this.db.prepare("UPDATE actions SET text = '' WHERE cls = 'timed' AND status NOT IN ('pending','creating') AND text != ''").run();
       let agents: AgentSnap[] | null = null;
       if (api) { try { agents = await api.listAgents(); } catch (e) { summary.listError = oneLine((e as Error)?.message, 120); } }
       const byId = agents ? new Map(agents.map((a) => [a.id, a])) : null;
       if (agents) this.restartSummary(agents, now);
       summary.expectations = await this.evaluateExpectations(byId, now);
+      summary.timed = this.fireTimed(now);
       if (api && agents) summary.watchdog = await this.watchdog(api, agents, now);
       if (this.settings.stewardRegistries.length) summary.steward = await this.steward(byId, now);
       summary.delivered = await this.deliver(api, now);
@@ -326,7 +419,7 @@ export class Sentinel {
     tx(this.db, () => {
       const rows = this.db.prepare("SELECT id, name FROM expectations WHERE owner = ? AND status = 'armed'").all(agent) as { id: string; name: string }[];
       this.db.prepare("UPDATE expectations SET status = 'cancelled', observed = 'owner agent archived', updated_ms = ? WHERE owner = ? AND status = 'armed'").run(now, agent);
-      this.db.prepare("UPDATE actions SET status = 'dropped', reason = 'agent_archived', updated_ms = ? WHERE agent = ? AND kind = 'wake' AND status = 'pending'").run(now, agent);
+      this.db.prepare("UPDATE actions SET status = 'dropped', reason = 'agent_archived', updated_ms = ? WHERE agent = ? AND kind = 'wake' AND cls != 'timed' AND status = 'pending'").run(now, agent);
       this.audit.line({ event: "expect.cancelled_archived", agent, expectations: rows.map((r) => r.id) });
       if (rows.length) this.notify(`archived:${agent}`, agent, "owner", 1, "Sentinel: expectations stopped",
         `Sentinel: agent ${shortId(agent)} was archived; ${rows.length} expectation(s) stopped, not restarted`,
@@ -510,7 +603,7 @@ export class Sentinel {
     const s = this.settings;
     const out = { wakes: 0, reopened: 0, notices: 0, pushed: 0, deferred: 0, respawned: 0, failed: 0, suppressed: 0 };
     // Backlog that is too old is suppressed, not delivered late.
-    const old = this.db.prepare("SELECT id, agent, cls, ref FROM actions WHERE kind = 'wake' AND status = 'pending' AND created_ms < ?").all(now - 2 * s.deferMaxMinutes * 60_000) as Array<{ id: number; agent: string; cls: string; ref: string | null }>;
+    const old = this.db.prepare("SELECT id, agent, cls, ref FROM actions WHERE kind = 'wake' AND cls != 'timed' AND status = 'pending' AND created_ms < ?").all(now - 2 * s.deferMaxMinutes * 60_000) as Array<{ id: number; agent: string; cls: string; ref: string | null }>;
     if (old.length) {
       tx(this.db, () => {
         for (const o of old) this.setAct(o.id, "suppressed", "too_old", now);
@@ -527,7 +620,8 @@ export class Sentinel {
       out.suppressed += old.length; this.audit.line({ event: "wake.suppressed", count: old.length });
     }
 
-    const due = this.db.prepare("SELECT * FROM actions WHERE kind = 'wake' AND status = 'pending' AND next_ms <= ? ORDER BY prio ASC, id ASC LIMIT 200").all(now) as ActRow[];
+    const due = this.db.prepare("SELECT * FROM actions WHERE kind = 'wake' AND cls != 'timed' AND status = 'pending' AND next_ms <= ? ORDER BY prio ASC, id ASC LIMIT 200").all(now) as ActRow[];
+    const touched = new Set<string>();   // agents sent a wake in this tick: a timed wake waits for the next one
     const byAgent = new Map<string, ActRow[]>();
     for (const w of due) { const k = w.agent ?? ""; byAgent.set(k, [...(byAgent.get(k) ?? []), w]); }
     // Fairness per lineage root: roots with fewer wakes in the last hour go first.
@@ -600,6 +694,7 @@ export class Sentinel {
           this.db.prepare("UPDATE agents SET woke_ms = ? WHERE agent = ?").run(now, agent);
           for (const x of live) this.setAct(x.id, "sent", landed ? "landed_on_failed_send" : reopen ? "reopened" : null, now);
         });
+        touched.add(agent);
         this.audit.line({ event: landed ? "wake.landed" : reopen ? "wake.reopened" : "wake.sent", agent, actions: live.map((x) => x.dedupe), ...(landed ? { try_ms: live[0].try_ms } : {}) });
         if (live[0].cls === "resume_reboot") {
           const req = live[0].ref ?? "?";
@@ -677,6 +772,8 @@ export class Sentinel {
       }
     }
 
+    await this.deliverTimed(api, now, out, touched);
+
     // Notices: local channels always; push (ntfy, desk) within class budgets, approvals first.
     const notices = this.db.prepare("SELECT * FROM actions WHERE kind = 'notify' AND status = 'pending' AND next_ms <= ? ORDER BY prio ASC, id ASC LIMIT 50").all(now) as ActRow[];
     for (const n of notices) {
@@ -689,6 +786,123 @@ export class Sentinel {
     }
     if (await this.flushDigest(api, now)) out.pushed++;
     return out;
+  }
+
+  // ---------------------------------------------------------------- W7: timed wakes (fire, deliver)
+
+  /** Due timed wakes become wake actions, one transaction each (status and outbox row together, the dedupe key is the
+   *  wake id), so no restart fires one twice. One whose window has passed (Sentinel was not running at its time) is
+   *  not delivered late; the owner is told. */
+  fireTimed(now: number) {
+    const out = { fired: 0, missed: 0 };
+    const rows = this.db.prepare("SELECT * FROM timed WHERE status = 'armed' AND at_ms <= ? ORDER BY at_ms ASC LIMIT 100").all(now) as TimedRow[];
+    for (const r of rows) {
+      tx(this.db, () => {
+        const cur = this.db.prepare("SELECT status FROM timed WHERE id = ?").get(r.id) as { status: string } | undefined;
+        if (cur?.status !== "armed") return;
+        if (now > r.expires_ms) {
+          out.missed++;
+          this.db.prepare("UPDATE timed SET status = 'missed', reason = 'sentinel_not_running', updated_ms = ? WHERE id = ?").run(now, r.id);
+          this.audit.line({ event: "timed.missed", id: r.id, caller: r.caller, target: r.target, name: r.name, at: iso(r.at_ms), late_min: Math.round((now - r.at_ms) / 60_000), prompt_sha256: r.prompt_sha });
+          const title = `Timed wake for ${shortId(r.target)} missed (due ${iso(r.at_ms)}; Sentinel was not running)`;
+          this.notify(`timed:${r.id}:missed`, r.caller, "owner", 2, title, title,
+            `Timed wake "${r.name}" (${r.id}) set by agent ${r.caller} for agent ${r.target} was due at ${iso(r.at_ms)}, but Sentinel was not running then, and its window ended at ${iso(r.expires_ms)}. ` +
+            `It was not delivered late. Prompt sha256 ${r.prompt_sha} (the prompt is not shown).`, now);
+          return;
+        }
+        out.fired++;
+        this.db.prepare("UPDATE timed SET status = 'queued', fired_ms = ?, updated_ms = ? WHERE id = ?").run(now, now, r.id);
+        this.enqueue({ dedupe: `timed:${r.id}`, kind: "wake", cls: "timed", prio: 1, agent: r.target, source: r.caller, ref: r.id, text: timedPrompt(r) }, now);
+        this.audit.line({ event: "timed.fired", id: r.id, caller: r.caller, target: r.target, name: r.name, at: iso(r.at_ms), late_s: Math.round((now - r.at_ms) / 1000), prompt_sha256: r.prompt_sha });
+      });
+    }
+    return out;
+  }
+
+  /** Delivers fired timed wakes, each alone (never merged), through the wake rules: never reopens a closed or archived
+   *  agent, per-agent and timed hourly caps, the memory guard, the reopen gate for an agent in error, a pending
+   *  steward resume first. Exactly once: the start of the first send is stamped before it, and a send that failed
+   *  (or never returned, the daemon died) is not repeated when the target started a turn since. */
+  private async deliverTimed(api: Api | null, now: number, out: Record<string, number>, touched: Set<string>) {
+    const s = this.settings;
+    const acts = this.db.prepare("SELECT * FROM actions WHERE kind = 'wake' AND cls = 'timed' AND status = 'pending' AND next_ms <= ? ORDER BY id ASC LIMIT 50").all(now) as ActRow[];
+    let budget = s.maxActionsPerTick;
+    for (const x of acts) {
+      const t = (x.ref ? this.db.prepare("SELECT * FROM timed WHERE id = ?").get(x.ref) : undefined) as TimedRow | undefined;
+      if (!t || t.status !== "queued") { this.setAct(x.id, "dropped", "timed_closed", now); continue; }
+      if (x.try_ms > 0 && this.agentRow(t.target, now).turn_before_ms >= x.try_ms) { this.timedSent(t, x, false, true, now, out); touched.add(t.target); continue; }
+      if (now > t.expires_ms) { this.timedFail(t, x.id, x.reason ?? (api ? "expired" : "no_api"), now); out.failed++; continue; }
+      if (!api || budget <= 0) continue;
+      const defer = (reason: string, ms: number) => { this.setAct(x.id, "pending", reason, now, Math.min(now + ms, t.expires_ms + 1)); out.deferred++; };
+      if (touched.has(t.target)) { defer("after_other_wake", 60_000); continue; }
+      const pr = this.db.prepare("SELECT created_ms FROM actions WHERE kind = 'wake' AND cls IN ('resume', 'resume_reboot', 'resume_restart') AND status = 'pending' AND agent = ?").get(t.target) as { created_ms: number } | undefined;
+      if (pr && now - pr.created_ms < 10 * 60_000) { defer("after_resume", 60_000); continue; }
+      if (this.rateCount("wake", t.target, now) >= s.maxWakesPerAgentPerHour || this.rateCount("wake_timed", null, now) >= s.maxTimedWakesPerHour) {
+        if (x.reason !== "rate_limited") this.audit.line({ event: "wake.rate_limited", agent: t.target, cls: "timed", actions: 1 });
+        defer("rate_limited", 5 * 60_000); continue;
+      }
+      const m = this.memRatio();
+      if (m !== null && m * 100 >= s.memoryGuardPercent) { defer(`memory_${Math.round(m * 100)}pct`, 5 * 60_000); continue; }
+      budget--;
+      const look = await api.getAgent(t.target);
+      if (look.kind === "error") { defer("api_error", 2 * 60_000); this.audit.line({ event: "wake.lookup_error", agent: t.target, error: oneLine(look.error, 120) }); continue; }
+      if (look.kind === "notFound") {
+        if (x.reason === "confirming_gone") { this.timedFail(t, x.id, "agent_gone", now); out.failed++; } else defer("confirming_gone", GONE_CONFIRM_MS);
+        continue;
+      }
+      const snap = look.agent;
+      if (snap.archivedAt) { this.onArchive(t.target, now); this.timedFail(t, x.id, "agent_archived", now); out.failed++; continue; }
+      if (t.target !== t.caller && this.optedOut(snap)) { this.timedFail(t, x.id, "opt_out", now); out.failed++; continue; }
+      if ((this.db.prepare("SELECT status FROM timed WHERE id = ?").get(t.id) as { status: string }).status !== "queued") { this.setAct(x.id, "dropped", "timed_closed", now); continue; }
+      if (snap.status === "closed") {
+        // Never reopened. Closed by the daemon restart (it was alive in an earlier boot): wait, within the wake's window,
+        // for the owner (or a W6 resume) to reopen it; closed by the owner or a tool: not delivered.
+        const row = this.agentRow(t.target, now);
+        if (row.alive_boot !== null && row.alive_boot !== this.boot) { defer("paused_by_restart", 60_000); continue; }
+        this.timedFail(t, x.id, "agent_closed", now); out.failed++; continue;
+      }
+      if ((snap.status === "running" || snap.status === "initializing") && t.behavior !== "steer") { defer("busy", 60_000); continue; }
+      const reopen = snap.status === "error";
+      if (reopen) { const gate = this.reopenGate(now); if (gate) { defer(gate, 5 * 60_000); continue; } }
+      this.db.prepare("UPDATE actions SET try_ms = ? WHERE id = ? AND try_ms = 0").run(now, x.id);
+      if (!x.try_ms) x.try_ms = now;
+      let sent = false;
+      try { await api.send(t.target, x.text); sent = true; } catch (e) { this.audit.line({ event: "wake.send_failed", agent: t.target, cls: "timed", error: oneLine((e as Error)?.message, 160) }); }
+      if (sent) { this.timedSent(t, x, reopen, false, now, out); touched.add(t.target); continue; }
+      const attempts = x.attempts + 1;
+      if (attempts >= 3) { this.db.prepare("UPDATE actions SET attempts = ? WHERE id = ?").run(attempts, x.id); this.timedFail(t, x.id, "send_failed", now); out.failed++; }
+      else { this.setAct(x.id, "pending", "send_failed", now, Math.min(now + 2 * 60_000, t.expires_ms + 1), attempts); out.deferred++; }
+    }
+  }
+
+  private timedSent(t: TimedRow, x: ActRow, reopen: boolean, landed: boolean, now: number, out: Record<string, number>) {
+    const why = landed ? "landed_on_failed_send" : reopen ? "reopened" : null;
+    tx(this.db, () => {
+      this.rate("wake", t.target, now); this.rate("wake_timed", null, now);
+      if (reopen) this.rate("reopen", null, now);
+      this.db.prepare("UPDATE agents SET woke_ms = ? WHERE agent = ?").run(now, t.target);
+      this.setAct(x.id, "sent", why, now);
+      this.db.prepare("UPDATE timed SET status = 'sent', reason = ?, updated_ms = ? WHERE id = ?").run(why, now, t.id);
+      if (reopen) this.notify(`reopened:${t.target}:${x.id}`, t.target, "owner", 1, "Sentinel: agent reopened",
+        `Sentinel reopened agent ${shortId(t.target)} (it was in error) to deliver a timed wake`, `Agent ${t.target} was in error; Sentinel sent it timed wake "${t.name}" of agent ${t.caller}, which restarts its session (reopen cap ${this.settings.maxReopensPerHour}/h).`, now);
+    });
+    this.audit.line({ event: landed ? "wake.landed" : reopen ? "wake.reopened" : "wake.sent", agent: t.target, actions: [x.dedupe], ...(landed ? { try_ms: x.try_ms } : {}) });
+    this.audit.line({ event: "timed.sent", id: t.id, caller: t.caller, target: t.target, name: t.name, at: iso(t.at_ms), late_s: Math.round((now - t.at_ms) / 1000), landed, reopened: reopen, behavior: t.behavior, prompt_sha256: t.prompt_sha });
+    if (reopen) out.reopened++; else out.wakes++;
+  }
+
+  /** Not delivered: one owner notice (fixed template: ids and a reason; never the prompt), the wake is failed. */
+  private timedFail(t: TimedRow, actId: number, why: string, now: number) {
+    const label = timedWhy(why);
+    tx(this.db, () => {
+      this.setAct(actId, "failed", why, now);
+      this.db.prepare("UPDATE timed SET status = 'failed', reason = ?, updated_ms = ? WHERE id = ?").run(why, now, t.id);
+      const title = `Timed wake for ${shortId(t.target)} not delivered: ${label}`;
+      this.notify(`timed:${t.id}:failed`, t.caller, "owner", 2, title, title,
+        `Timed wake "${t.name}" (${t.id}) set by agent ${t.caller} for agent ${t.target}, due ${iso(t.at_ms)}, was not delivered: ${label} (${why}).` +
+        `${label === "agent closed" ? " Sentinel never reopens a closed agent." : ""} Prompt sha256 ${t.prompt_sha} (the prompt is not shown).`, now);
+    });
+    this.audit.line({ event: "timed.failed", id: t.id, caller: t.caller, target: t.target, name: t.name, why, prompt_sha256: t.prompt_sha });
   }
 
   private expNames(acts: ActRow[]): string {
@@ -829,6 +1043,7 @@ export class Sentinel {
     return {
       expectations: Object.fromEntries(q("SELECT status AS k, COUNT(*) AS n FROM expectations GROUP BY status").map((r) => [r.k, r.n])),
       actions: Object.fromEntries(q("SELECT status AS k, COUNT(*) AS n FROM actions GROUP BY status").map((r) => [r.k, r.n])),
+      timed: Object.fromEntries(q("SELECT status AS k, COUNT(*) AS n FROM timed GROUP BY status").map((r) => [r.k, r.n])),
       pendingPermissions: (this.db.prepare("SELECT COUNT(*) AS n FROM perms").get() as { n: number }).n,
       fileChecks: this.reader.disabled ? "disabled" : `ok (${this.reader.stuck} stuck reads)`,
     };
@@ -900,4 +1115,26 @@ export function mergePrompts(texts: string[]): string {
   const shown = texts.slice(0, 5);
   return `[sentinel] ${texts.length} items need you:\n\n` + shown.map((t, i) => `--- ${i + 1} ---\n${t}`).join("\n\n") +
     (texts.length > shown.length ? `\n\n…and ${texts.length - shown.length} more; call expect_list.` : "");
+}
+
+/** W7: to the caller itself the prompt goes verbatim (it may be a slash command); to another agent after one line
+ *  that names the caller and the wake. */
+export function timedPrompt(r: Pick<TimedRow, "name" | "caller" | "target" | "prompt" | "created_ms" | "at_ms">): string {
+  if (r.caller === r.target) return r.prompt;
+  return `[sentinel] Timed wake "${r.name}" from agent ${r.caller} (set ${iso(r.created_ms)} for ${iso(r.at_ms)}):\n\n${r.prompt}`;
+}
+
+/** The owner-facing reason a timed wake was not delivered (fixed words). */
+export function timedWhy(why: string): string {
+  if (why === "agent_closed" || why === "paused_by_restart") return "agent closed";
+  if (why === "agent_archived") return "agent archived";
+  if (why === "agent_gone" || why === "confirming_gone") return "agent gone";
+  if (why === "opt_out") return "agent opted out";
+  if (why === "send_failed") return "send failed";
+  if (why === "busy") return "agent busy";
+  if (why === "rate_limited") return "rate limit";
+  if (why.startsWith("memory_")) return "memory guard";
+  if (why === "hold_after_restart" || why === "reopen_cap") return "reopen held back";
+  if (why === "api_error" || why === "no_api") return "daemon API unavailable";
+  return "expired";
 }
