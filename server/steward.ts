@@ -5,7 +5,9 @@
 //      command (a fixed template: command + registry id), first and alone, so it re-arms its session hooks;
 //   2. result lines whose evidence (request id, output/status file name) is not in the timeline -> wake, later owner;
 //   3. a state-change line newer than runbook_verified_ms -> wake, later owner;
-//   4. the lead closed or gone while armed -> owner (never a reopen);
+//   4. the lead closed or gone while armed -> owner (never a reopen), except W6: after a kernel reboot that the runner
+//      log shows was requested, the closed lead is reopened with the resume command, once per boot (setting
+//      stewardResumeAfterTriggeredReboot); after any other reboot the owner is asked to start it;
 //   5. the same subject failing with the same FAIL line twice in the window -> owner;
 //   6. an open request that no armed expectation of the lead names -> wake.
 // Declarative only: no shell, no regex from files, every read through the worker Reader under allowedRoots, bounded
@@ -26,6 +28,10 @@ export const LIST_MAX = 5;                // ids named in one aggregated wake or
 export const RECONCILE_MAX = 2 * 1024 * 1024; // log tail re-read when the verbs change or the daemon restarts
 export const PENDING_TTL = 4 * 3_600_000;  // a pending item older than this is dropped, not chased
 const MIN = 60_000;
+export const REBOOT_WINDOW = 15 * MIN;     // W6: a runner reboot line counts if written at most this long before the kernel boot
+export const REBOOT_SKEW = 2 * MIN;        // ... or this little after it (btime is derived from the wall clock)
+export const REBOOT_DAEMON_MAX = 30 * MIN; // the daemon start belongs to the reboot only if it came up this soon after the kernel
+export const REBOOT_TAIL = 256 * 1024;     // log tail searched for the reboot request
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -157,6 +163,8 @@ CREATE TABLE IF NOT EXISTS steward_log (key TEXT PRIMARY KEY, regpath TEXT NOT N
 CREATE TABLE IF NOT EXISTS steward_pending (key TEXT NOT NULL, req TEXT NOT NULL, kind TEXT NOT NULL, line_ms INTEGER NOT NULL,
   evidence TEXT NOT NULL, subject TEXT NOT NULL, stage INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (key, req, kind));
 CREATE TABLE IF NOT EXISTS steward_fail (key TEXT NOT NULL, req TEXT NOT NULL, fkey TEXT NOT NULL, ms INTEGER NOT NULL, PRIMARY KEY (key, req));
+CREATE TABLE IF NOT EXISTS steward_reboot (key TEXT NOT NULL, kboot TEXT NOT NULL, daemon_boot TEXT NOT NULL, outcome TEXT NOT NULL,
+  req TEXT, dedupe TEXT, ms INTEGER NOT NULL, PRIMARY KEY (key, kboot));
 `;
 
 export function ensureStewardSchema(db: DatabaseSync) {
@@ -185,6 +193,32 @@ async function terminalIds(c: StewardCtx, reg: Registry): Promise<Set<string> | 
   return ids;
 }
 
+/** W6: the runner request this kernel boot carried out, or why there is none. Evidence is a "start reboot" line or an
+ *  "end reboot" line that did not fail (rc=0 or no rc), written within REBOOT_WINDOW before the kernel boot (REBOOT_SKEW
+ *  after it at most) and not before the registry was armed. A request whose "end reboot" failed is no evidence. */
+export function rebootEvidence(text: string, kernelBootMs: number, armedMs: number): { req: string; ms: number } | { req: null; why: string } {
+  const byReq = new Map<string, { ms: number; failed: boolean }>();
+  let stale = 0;
+  for (const raw of text.split("\n")) {
+    const l = parseLogLine(raw);
+    if (!l || (l.verb !== "start" && l.verb !== "end")) continue;
+    const ph = phraseOf(l);
+    if (ph !== "start reboot" && ph !== "end reboot") continue;
+    if (l.ms < kernelBootMs - REBOOT_WINDOW || l.ms > kernelBootMs + REBOOT_SKEW || l.ms < armedMs) { stale++; continue; }
+    const e = byReq.get(l.req) ?? { ms: 0, failed: false };
+    if (ph === "end reboot" && failed(l)) e.failed = true;
+    e.ms = Math.max(e.ms, l.ms);
+    byReq.set(l.req, e);
+  }
+  let best: { req: string; ms: number } | null = null;
+  for (const [req, e] of byReq) if (!e.failed && (!best || e.ms > best.ms)) best = { req, ms: e.ms };
+  if (best) return best;
+  return { req: null, why: byReq.size ? "reboot request failed" : stale ? "reboot line outside the window or before the registry was armed" : "no reboot line" };
+}
+
+/** A request id's distinctive part for a phone title: the hex after the last "-", else the id; 8 characters. */
+export const req8 = (req: string) => (req.includes("-") ? req.slice(req.lastIndexOf("-") + 1) : req).slice(0, 8);
+
 const list = (reqs: string[]) => reqs.slice(0, LIST_MAX).join(", ") + (reqs.length > LIST_MAX ? ` and ${reqs.length - LIST_MAX} more` : "");
 const resumeHint = (resume: string, id: string) => (resume ? ` If your steward's hooks are gone (restart, /clear), run \`${resume} ${id}\` first.` : "");
 
@@ -204,22 +238,72 @@ export function watchdogPrompt(regId: string, reqs: string[], log: string): stri
 export interface StewardEntry { path: string; lead: string }
 export interface StewardCtx {
   db: DatabaseSync; reader: Reader; roots: string[]; bootMs: number; boot: string;
+  /** The kernel boot (boot_id, btime), read once at plugin start; null when unknown (W6 then stays off). */
+  kernel: { id: string; ms: number } | null;
   statusOf: ((id: string) => AgentStatusName) | null;
   closedMs: (agent: string) => number;
-  enqueueWake: (dedupe: string, agent: string, text: string, cls: string, prio: number) => boolean;
+  enqueueWake: (dedupe: string, agent: string, text: string, cls: string, prio: number, ref?: string) => boolean;
   notifyOwner: (dedupe: string, agent: string | null, level: number, title: string, push: string, body: string) => boolean;
   audit: (e: Record<string, unknown>) => void;
-  settings: { registries: StewardEntry[]; resume: string; rowMin: number; ownerMin: number; verifyMin: number; watchdogMin: number; recurrenceHours: number };
+  settings: { registries: StewardEntry[]; resume: string; rebootResume: boolean; rowMin: number; ownerMin: number; verifyMin: number; watchdogMin: number; recurrenceHours: number };
 }
 
 /** One pass over every listed registry. Never throws (errors are audited); returns counts. */
 export async function stewardTick(c: StewardCtx, now: number): Promise<Record<string, number>> {
-  const out = { registries: 0, resumes: 0, rowWakes: 0, ownerNotices: 0, verifyWakes: 0, watchdogWakes: 0, recurrences: 0, invalid: 0, lines: 0 };
+  const out = { registries: 0, resumes: 0, rebootResumes: 0, rebootNotices: 0, rowWakes: 0, ownerNotices: 0, verifyWakes: 0, watchdogWakes: 0, recurrences: 0, invalid: 0, lines: 0 };
   for (const e of c.settings.registries.slice(0, 8)) {
     try { await oneRegistry(c, e, now, out); }
     catch (err) { c.audit({ event: "steward.error", registry: e.path, error: oneLine((err as Error)?.message ?? err, 160) }); }
   }
   return out;
+}
+
+/** W6. Returns true when it handled the lead this tick (the W5 "lead not running" notice is then not sent). Acts only
+ *  when the setting is on, a resume command is set, the kernel boot is known, the daemon came up within
+ *  REBOOT_DAEMON_MAX of it (a later daemon restart is W5 as before) and the lead's status is known. Decides once per
+ *  (registry, kernel boot): lead closed + runner evidence -> the resume wake, which delivery may send to the closed
+ *  lead (a reopen); lead closed without evidence -> one owner notice; any other status -> recorded, W5 as before. */
+async function rebootStep(c: StewardCtx, reg: Registry, key: string, regPath: string, st: AgentStatusName | null, out: Record<string, number>): Promise<boolean> {
+  const s = c.settings;
+  const k = c.kernel;
+  if (!s.rebootResume || !s.resume || !k || st === null || c.bootMs - k.ms > REBOOT_DAEMON_MAX) return false;
+  const row = c.db.prepare("SELECT outcome, daemon_boot, dedupe FROM steward_reboot WHERE key = ? AND kboot = ?").get(key, k.id) as
+    { outcome: string; daemon_boot: string; dedupe: string | null } | undefined;
+  if (row) {
+    if (row.daemon_boot !== c.boot) return false;
+    if (row.outcome === "notified") return true;
+    if (row.outcome === "resumed" && row.dedupe) {
+      const a = c.db.prepare("SELECT status FROM actions WHERE dedupe = ?").get(row.dedupe) as { status: string } | undefined;
+      return a?.status === "pending";   // while the resume is on its way; a lead closed after it is W5 again
+    }
+    return false;
+  }
+  if (st === "gone") return false;      // not listed (yet): decide when it is
+  const record = (outcome: string, req: string | null, dedupe: string | null) =>
+    c.db.prepare("INSERT OR IGNORE INTO steward_reboot (key, kboot, daemon_boot, outcome, req, dedupe, ms) VALUES (?, ?, ?, ?, ?, ?, ?)").run(key, k.id, c.boot, outcome, req, dedupe, c.bootMs);
+  if (st !== "closed") { record(`lead_${st}`, null, null); return false; }
+
+  const t = await c.reader.probe({ path: reg.log, roots: c.roots, tail: REBOOT_TAIL });
+  const ev = t.ok ? rebootEvidence(t.text ?? "", k.ms, reg.armed_ms) : { req: null, why: `runner log not readable (${t.reason ?? "?"})` };
+  const lead8 = reg.lead_agent.slice(0, 8);
+  if (ev.req !== null) {
+    // the same dedupe as the W5 resume (1): one resume per daemon boot and lead close, whichever comes first
+    const dedupe = `steward:resume:${key}:${c.boot}:${c.closedMs(reg.lead_agent)}`;
+    const queued = c.enqueueWake(dedupe, reg.lead_agent, `${s.resume} ${reg.id}`, "resume_reboot", 0, ev.req);
+    record(queued ? "resumed" : "resume_exists", ev.req, dedupe);
+    c.audit({ event: "steward.resume_after_reboot", phase: queued ? "queued" : "already_queued", registry: regPath, incident: reg.id, lead: reg.lead_agent,
+      req: ev.req, line: iso(ev.ms), kernel_boot: iso(k.ms) });
+    if (queued) out.rebootResumes++;
+    return queued;
+  }
+  const cmd = `${s.resume} ${reg.id}`;
+  const sent = c.notifyOwner(`steward:reboot:${key}:${k.id}`, reg.lead_agent, 2, "Box rebooted unexpectedly: start the incident lead",
+    `Sentinel: box rebooted with no runner request; incident ${reg.id} lead ${lead8} is closed: open it and run ${cmd}`,
+    `The box rebooted at ${iso(k.ms)} and the runner log ${reg.log} has no reboot request for it (${ev.why}). Incident ${reg.id} is armed and its lead agent ${reg.lead_agent} is closed. Sentinel does not reopen it after a reboot it cannot account for: open the lead and run \`${cmd}\`.`);
+  record("notified", null, null);
+  c.audit({ event: "steward.reboot_untriggered", registry: regPath, incident: reg.id, lead: reg.lead_agent, why: ev.why, kernel_boot: iso(k.ms) });
+  if (sent) { out.rebootNotices++; out.ownerNotices++; }
+  return true;
 }
 
 type Op = { open?: LogLine; result?: LogLine; close?: LogLine; fail?: { l: LogLine; fkey: string; subject: string; line: string } };
@@ -241,8 +325,11 @@ async function oneRegistry(c: StewardCtx, e: StewardEntry, now: number, out: Rec
   const st = c.statusOf ? c.statusOf(reg.lead_agent) : null;
   const hourB = Math.floor(now / HOUR);
 
-  // 4. the lead is closed or gone: tell the owner, never reopen
-  if (st === "closed" || st === "gone" || st === "archived") {
+  // W6: the first look at the lead after a kernel reboot, once per registry per kernel boot
+  const afterReboot = await rebootStep(c, reg, key, p.path, st, out);
+
+  // 4. the lead is closed or gone: tell the owner, never reopen (W6 above is the one exception)
+  if ((st === "closed" || st === "gone" || st === "archived") && !afterReboot) {
     if (c.notifyOwner(`steward:lead:${key}:${st}:${c.boot}`, st === "gone" ? null : reg.lead_agent, 2, "Sentinel: incident lead not running",
       `Sentinel: the lead of incident ${reg.id} is ${st}; reopen it${s.resume ? `, then run ${s.resume} ${reg.id}` : ""}`,
       `Incident ${reg.id} is armed, but its lead agent ${reg.lead_agent} is ${st}. Sentinel never reopens agents.${s.resume ? ` Reopen it and run \`${s.resume} ${reg.id}\` so its hooks are re-armed.` : ""}`)) out.ownerNotices++;

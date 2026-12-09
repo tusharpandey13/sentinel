@@ -59,7 +59,7 @@ test("E-03 miss: self-contained prompt, retry window, budget, then 'gave up' rea
   assert.equal(api.sent.length, 2); assert.match(api.sent[1].text, /Wake 2 of 2/);
   await s.tick(api, T0 + 123 * MIN);
   assert.equal(api.sent.length, 2);
-  assert.equal(s.expectList("agentA")[0].status, "exhausted");
+  assert.equal(s.expectList("agentA", T0 + 3_600_000)[0].status, "exhausted");
   assert.ok(pushed.some((n) => /gave up: expectation build of agent agentA/.test(n.push) && n.level === 2));
 });
 
@@ -99,7 +99,7 @@ test("B1-b archived owner: expectations stop, no wake, no respawn, the owner is 
   api.agents.get("agentA")!.archivedAt = new Date(T0).toISOString();
   for (const t of [61, 64, 67]) await s.tick(api, T0 + t * MIN);
   assert.equal(api.sent.length + api.created.length, 0);
-  assert.equal(s.expectList("agentA")[0].status, "cancelled");
+  assert.equal(s.expectList("agentA", T0 + 3_600_000)[0].status, "cancelled");
   assert.ok(pushed.some((n) => /archived/.test(n.push)));
   // archived without the hook (seen only by lookup): same result
   const w = world({ respawn: true });
@@ -148,7 +148,7 @@ test("B1-d respawn: off by default; on: only after 'gone' is confirmed twice, sa
   await off.s.expect(owner("ghost"), { name: "n", check: fileCheck(off.roots), deadline: "1h" }, T0);
   for (const t of [61, 62, 64, 66]) await off.s.tick(a0, T0 + t * MIN);
   assert.equal(a0.created.length, 0);
-  assert.equal(off.s.expectList("ghost")[0].status, "orphaned");
+  assert.equal(off.s.expectList("ghost", T0 + 3_600_000)[0].status, "orphaned");
   assert.ok(off.pushed.some((n) => /is gone; expectation n not restarted/.test(n.push)));
 
   const { s, roots, pushed } = world({ respawn: true });

@@ -41,13 +41,13 @@ export class FakeApi implements Api {
 export const T0 = Date.parse("2026-12-08T00:00:00Z");
 export const MIN = 60_000;
 
-export function world(over: Partial<Settings> = {}, dir = tmp(), boot = "boot1", opts: { startMs?: number; mem?: () => number | null } = {}) {
+export function world(over: Partial<Settings> = {}, dir = tmp(), boot = "boot1", opts: { startMs?: number; mem?: () => number | null; kernel?: { id: string; ms: number } | null } = {}) {
   const roots = join(dir, "steps");
   mkdirSync(roots, { recursive: true });
   const pushed: Array<{ title: string; push: string; level: number }> = [];
   const db = openDb(join(dir, "data"));
   const s = new Sentinel({ db, audit: new AuditLog(join(dir, "data")), spool: new AuditLog(join(dir, "data"), "notices.jsonl"), sharedDir: join(dir, "data", "shared"), boot, reader: inlineReader(),
-    push: async (n) => { pushed.push(n); return true; }, startMs: opts.startMs ?? T0 - 86_400_000, memRatio: opts.mem ?? (() => 0.3) });
+    push: async (n) => { pushed.push(n); return true; }, startMs: opts.startMs ?? T0 - 86_400_000, memRatio: opts.mem ?? (() => 0.3), kernel: opts.kernel ?? null });
   s.settings = { ...DEFAULTS, allowedRoots: [roots], ...over };
   return { s, db, dir, roots, pushed };
 }

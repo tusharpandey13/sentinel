@@ -84,6 +84,16 @@ export function daemonBootKey(ppid: number, read: (p: string) => string = (p) =>
   return `daemon-pid:${ppid}${/^\d+$/.test(start) ? `:${start}` : ""}${/^[0-9a-f]{8}$/.test(boot) ? `:${boot}` : ""}`;
 }
 
+/** The kernel boot for W6: boot_id and the boot time (btime in /proc/stat, wall clock, seconds). Read once at plugin
+ *  start (two small /proc files); null when either is missing or malformed. */
+export function kernelBoot(read: (p: string) => string = (p) => readFileSync(p, "utf8")): { id: string; ms: number } | null {
+  try {
+    const id = read("/proc/sys/kernel/random/boot_id").trim();
+    const m = /^btime (\d{9,11})$/m.exec(read("/proc/stat"));
+    return /^[0-9a-f-]{36}$/.test(id) && m ? { id, ms: Number(m[1]) * 1000 } : null;
+  } catch { return null; }
+}
+
 const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\]):\d{2,5}$/;
 
 /** Only the daemon's own environment (inherited by the plugin child) or the default; never config.json, which

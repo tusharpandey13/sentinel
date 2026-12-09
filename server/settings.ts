@@ -54,6 +54,10 @@ export interface Settings {
   stewardRegistries: Array<{ path: string; lead: string }>;
   /** W5: the command a lead gets after a daemon restart, followed by the registry id. Empty = no resume wakes. */
   stewardResumeCommand: string;
+  /** W6: after a kernel reboot that the runner log shows was requested (a "start reboot" or "end reboot rc=0" line at
+   *  most 15 min before the kernel boot and after the registry was armed), reopen the closed lead of each armed
+   *  registry with the resume command, once per boot; any other reboot gets one owner notice. Off = W5 (never reopen). */
+  stewardResumeAfterTriggeredReboot: boolean;
   stewardRowMinutes: number;
   stewardOwnerMinutes: number;
   stewardVerifyMinutes: number;
@@ -100,6 +104,7 @@ export const DEFAULTS: Settings = {
   injectTools: true,
   stewardRegistries: [],
   stewardResumeCommand: "",
+  stewardResumeAfterTriggeredReboot: false,
   stewardRowMinutes: 15,
   stewardOwnerMinutes: 45,
   stewardVerifyMinutes: 20,
@@ -166,6 +171,7 @@ export function normalizeSettings(raw: unknown): Settings {
     injectTools: bool(r.injectTools, D.injectTools),
     stewardRegistries: regs,
     stewardResumeCommand: resume,
+    stewardResumeAfterTriggeredReboot: bool(r.stewardResumeAfterTriggeredReboot, D.stewardResumeAfterTriggeredReboot),
     stewardRowMinutes: clamp(r.stewardRowMinutes, 2, 240, D.stewardRowMinutes),
     stewardOwnerMinutes: clamp(r.stewardOwnerMinutes, 5, 24 * 60, D.stewardOwnerMinutes),
     stewardVerifyMinutes: clamp(r.stewardVerifyMinutes, 2, 24 * 60, D.stewardVerifyMinutes),

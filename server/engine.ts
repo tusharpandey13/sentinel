@@ -3,6 +3,7 @@
 // restart loses nothing. Hard rules:
 //   - never answers a permission, never runs a shell, never reads files on the main thread (reader.ts);
 //   - never restarts an agent the owner archived or closed; respawn is off by default and needs a confirmed "gone";
+//     the one exception (W6, off by default) is a steward lead closed by a reboot the runner log shows was requested;
 //   - the wake budget belongs to (root agent lineage, expectation name) and re-arming never resets it;
 //   - reopens and respawns are capped box-wide and held back under memory pressure and after a daemon restart;
 //   - push channels (ntfy, desk) carry fixed templates only (ids, names, counts); other agents' text stays local,
@@ -14,7 +15,7 @@ import { parseDeadline, parseDuration, clean, oneLine, fence, iso, ago, hash, re
 import { DEFAULTS, type Settings } from "./settings.ts";
 import { tx, getMeta, setMeta, type AuditLog } from "./store.ts";
 import type { Reader } from "./reader.ts";
-import { stewardTick, ensureStewardSchema } from "./steward.ts";
+import { stewardTick, ensureStewardSchema, req8 } from "./steward.ts";
 
 export interface PermLike { id: string; name?: string; kind?: string; title?: string }
 export interface AgentSnap {
@@ -89,12 +90,15 @@ export function respawnMode(armMode: string | null, nowMode: string | null): "pl
 
 export class Sentinel {
   db: DatabaseSync; audit: AuditLog; spool: AuditLog; sharedDir: string; boot: string; bootMs: number;
+  /** The kernel boot (boot_id, btime ms), for W6; null when /proc could not be read. */
+  kernel: { id: string; ms: number } | null;
   reader: Reader; push: Pusher; log: (m: string) => void; memRatio: () => number | null;
   readCfg: ((agent: string) => Promise<{ cfg: RespawnCfg | null; refusal: string | null }>) | null;
   settings: Settings = DEFAULTS;
   lastTick: { ms: number; summary: Record<string, unknown> } | null = null;
 
-  constructor(o: { db: DatabaseSync; audit: AuditLog; spool: AuditLog; sharedDir: string; boot: string; reader: Reader; push?: Pusher; log?: (m: string) => void; startMs?: number; memRatio?: () => number | null; readCfg?: (agent: string) => Promise<{ cfg: RespawnCfg | null; refusal: string | null }> }) {
+  constructor(o: { db: DatabaseSync; audit: AuditLog; spool: AuditLog; sharedDir: string; boot: string; reader: Reader; push?: Pusher; log?: (m: string) => void; startMs?: number; memRatio?: () => number | null; readCfg?: (agent: string) => Promise<{ cfg: RespawnCfg | null; refusal: string | null }>; kernel?: { id: string; ms: number } | null }) {
+    this.kernel = o.kernel ?? null;
     this.db = o.db; this.audit = o.audit; this.spool = o.spool; this.sharedDir = o.sharedDir; this.boot = o.boot; this.reader = o.reader;
     this.push = o.push ?? (async () => false); this.log = o.log ?? (() => undefined); this.memRatio = o.memRatio ?? (() => null); this.readCfg = o.readCfg ?? null;
     const start = o.startMs ?? Date.now();
@@ -184,8 +188,8 @@ export class Sentinel {
     });
   }
 
-  expectList(ownerId: string): ExpRow[] {
-    return this.db.prepare("SELECT * FROM expectations WHERE owner = ? AND (status = 'armed' OR updated_ms > ?) ORDER BY created_ms DESC LIMIT 40").all(ownerId, Date.now() - DAY) as ExpRow[];
+  expectList(ownerId: string, now = Date.now()): ExpRow[] {
+    return this.db.prepare("SELECT * FROM expectations WHERE owner = ? AND (status = 'armed' OR updated_ms > ?) ORDER BY created_ms DESC LIMIT 40").all(ownerId, now - DAY) as ExpRow[];
   }
 
   // ---------------------------------------------------------------- hook events (cheap SQLite writes only)
@@ -220,12 +224,12 @@ export class Sentinel {
   async steward(byId: Map<string, AgentSnap> | null, now: number) {
     const s = this.settings;
     return stewardTick({
-      db: this.db, reader: this.reader, roots: this.roots(), bootMs: this.bootMs, boot: this.boot, statusOf: this.statusOf(byId),
+      db: this.db, reader: this.reader, roots: this.roots(), bootMs: this.bootMs, boot: this.boot, kernel: this.kernel, statusOf: this.statusOf(byId),
       closedMs: (agent) => (this.db.prepare("SELECT closed_ms FROM agents WHERE agent = ?").get(agent) as { closed_ms: number } | undefined)?.closed_ms ?? 0,
-      enqueueWake: (dedupe, agent, text, cls, prio) => this.enqueue({ dedupe, kind: "wake", cls, prio, agent, text }, now),
+      enqueueWake: (dedupe, agent, text, cls, prio, ref) => this.enqueue({ dedupe, kind: "wake", cls, prio, agent, text, ref: ref ?? null }, now),
       notifyOwner: (dedupe, agent, level, title, push, body) => this.notify(dedupe, agent, "owner", level, title, push, body, now),
       audit: (e) => this.audit.line(e),
-      settings: { registries: s.stewardRegistries, resume: s.stewardResumeCommand, rowMin: s.stewardRowMinutes, ownerMin: s.stewardOwnerMinutes,
+      settings: { registries: s.stewardRegistries, resume: s.stewardResumeCommand, rebootResume: s.stewardResumeAfterTriggeredReboot, rowMin: s.stewardRowMinutes, ownerMin: s.stewardOwnerMinutes,
         verifyMin: s.stewardVerifyMinutes, watchdogMin: s.stewardWatchdogMinutes, recurrenceHours: s.stewardRecurrenceHours },
     }, now);
   }
@@ -249,10 +253,11 @@ export class Sentinel {
     this.db.prepare("UPDATE actions SET status = ?, reason = ?, updated_ms = ?, next_ms = COALESCE(?, next_ms), attempts = COALESCE(?, attempts) WHERE id = ?").run(status, reason, now, next ?? null, attempts ?? null, id);
   }
 
-  /** Reopen or respawn allowed now? */
-  reopenGate(now: number): string | null {
+  /** Reopen or respawn allowed now? The W6 resume of a lead after a requested reboot skips the post-restart hold (it is
+   *  one agent, once per boot, and the owner's rule is to resume it at once); memory and the hourly cap still apply. */
+  reopenGate(now: number, afterRequestedReboot = false): string | null {
     const s = this.settings;
-    if (now < this.bootMs + s.reopenHoldMinutes * 60_000) return "hold_after_restart";
+    if (!afterRequestedReboot && now < this.bootMs + s.reopenHoldMinutes * 60_000) return "hold_after_restart";
     const m = this.memRatio();
     if (m !== null && m * 100 >= s.memoryGuardPercent) return `memory_${Math.round(m * 100)}pct`;
     if (this.rateCount("reopen", null, now) >= s.maxReopensPerHour) return "reopen_cap";
@@ -508,7 +513,7 @@ export class Sentinel {
     if (old.length) {
       tx(this.db, () => {
         for (const o of old) this.setAct(o.id, "suppressed", "too_old", now);
-        for (const o of old.filter((x) => x.cls === "resume")) this.notify(`resume-dropped:${o.id}`, o.agent, "owner", 2, "Sentinel: resume not delivered",
+        for (const o of old.filter((x) => isResumeCls(x.cls))) this.notify(`resume-dropped:${o.id}`, o.agent, "owner", 2, "Sentinel: resume not delivered",
           `Sentinel could not deliver the steward resume to agent ${shortId(o.agent)}; run it yourself`,
           `The steward resume command for agent ${o.agent} could not be delivered within ${2 * s.deferMaxMinutes} min (agent busy or closed). Run it in that agent's session.`, now);
         // Dropped expectation wakes always reach the owner: one owner notice per agent per hour.
@@ -526,7 +531,7 @@ export class Sentinel {
     for (const w of due) { const k = w.agent ?? ""; byAgent.set(k, [...(byAgent.get(k) ?? []), w]); }
     // Fairness per lineage root: roots with fewer wakes in the last hour go first.
     const rootOfAct = (agent: string, acts: ActRow[]) => {
-      const ref = acts.find((x) => x.ref)?.ref;
+      const ref = acts.find((x) => x.cls === "exp" && x.ref)?.ref;
       const r = ref ? (this.db.prepare("SELECT root FROM expectations WHERE id = ?").get(ref) as { root: string } | undefined)?.root : undefined;
       return r ?? this.rootOf(agent);
     };
@@ -536,7 +541,7 @@ export class Sentinel {
     for (const { agent, acts, root } of groups) {
       if (budget <= 0 || !api) break;
       const live = acts.filter((x) => {
-        if (!x.ref) return true;
+        if (!x.ref || x.cls !== "exp") return true;   // only expectation wakes carry an expectation id (W6 resumes carry a request id)
         const e = this.db.prepare("SELECT status FROM expectations WHERE id = ?").get(x.ref) as { status: string } | undefined;
         const ok = !!e && (e.status === "armed" || e.status === "met" || e.status === "exhausted");
         if (!ok) this.setAct(x.id, "dropped", "expectation_closed", now);
@@ -545,9 +550,9 @@ export class Sentinel {
       if (!live.length) continue;
       // A resume command must arrive alone, verbatim (a slash command) and first: while one is pending for this agent,
       // its other wakes wait until after it; when it is due, it goes alone and the rest follow on a later tick.
-      const resumeAct = live.find((x) => x.cls === "resume");
+      const resumeAct = live.find((x) => isResumeCls(x.cls));
       if (!resumeAct) {
-        const pr = this.db.prepare("SELECT next_ms, created_ms FROM actions WHERE kind = 'wake' AND cls = 'resume' AND status = 'pending' AND agent = ?").get(agent) as { next_ms: number; created_ms: number } | undefined;
+        const pr = this.db.prepare("SELECT next_ms, created_ms FROM actions WHERE kind = 'wake' AND cls IN ('resume', 'resume_reboot') AND status = 'pending' AND agent = ?").get(agent) as { next_ms: number; created_ms: number } | undefined;
         if (pr && now - pr.created_ms < 10 * 60_000) { for (const x of live) this.setAct(x.id, "pending", "after_resume", now, Math.min(Math.max(pr.next_ms, now) + 60_000, pr.created_ms + 10 * 60_000)); continue; }
       } else if (live.length > 1) {
         for (const x of live) if (x !== resumeAct) this.setAct(x.id, "pending", "after_resume", now, now + 60_000);
@@ -555,7 +560,10 @@ export class Sentinel {
       }
       const hasExp = live.some((x) => x.cls === "exp");
       const defer = (reason: string, ms: number) => { for (const x of live) this.setAct(x.id, "pending", reason, now, now + ms); out.deferred++; };
-      const isResume = live.length === 1 && live[0].cls === "resume";
+      const isResume = live.length === 1 && isResumeCls(live[0].cls);
+      // W6: the resume of a steward lead after a reboot the runner log shows was requested may reopen the closed lead
+      // lead of a configured registry (the steward binds it; checked again here, at the only place that reopens)
+      const rebootResume = isResume && live[0].cls === "resume_reboot" && s.stewardResumeAfterTriggeredReboot && s.stewardRegistries.some((r) => r.lead === agent);
       const cls = isResume ? "wake_resume" : hasExp ? "wake_exp" : "wake_watch";
       const clsMax = hasExp ? s.maxExpectationWakesPerHour : s.maxWatchdogWakesPerHour;
       const limited = isResume
@@ -575,7 +583,7 @@ export class Sentinel {
       const watchOnly = live.every((x) => x.cls !== "exp");
       if (watchOnly && this.optedOut(snap)) {
         for (const x of live) this.setAct(x.id, "skipped", "opt_out", now);
-        if (live.some((x) => x.cls === "resume")) this.notify(`resume-optout:${agent}:${this.boot}`, agent, "owner", 2, "Sentinel: resume not sent",
+        if (live.some((x) => isResumeCls(x.cls))) this.notify(`resume-optout:${agent}:${this.boot}`, agent, "owner", 2, "Sentinel: resume not sent",
           `Sentinel did not send the steward resume to agent ${shortId(agent)}: it is opted out`, `Agent ${agent} is labelled ${this.settings.optOutLabel}=off, so Sentinel did not send it the steward resume command after the restart.`, now);
         continue;
       }
@@ -595,8 +603,8 @@ export class Sentinel {
         continue;
       }
 
-      if (snap.status === "closed") {
-        // Sentinel never reopens a closed agent. Closed by a restart -> "paused"; else closed by the owner.
+      if (snap.status === "closed" && !rebootResume) {
+        // Sentinel never reopens a closed agent (W6 above is the one exception). Closed by a restart -> "paused"; else closed by the owner.
         const row = this.agentRow(agent, now);
         const byRestart = row.alive_boot !== null && row.alive_boot !== this.boot;
         for (const x of live) this.setAct(x.id, "notified", watchOnly ? "closed_watchdog" : byRestart ? "paused_by_restart" : "closed_by_owner", now);
@@ -607,10 +615,10 @@ export class Sentinel {
         out.failed++;
         continue;
       }
-      const reopen = snap.status === "error";
+      const reopen = snap.status === "error" || snap.status === "closed";
       if (reopen) {
-        if (snap.status === "error" && watchOnly && !s.wakeOnError) { for (const x of live) this.setAct(x.id, "skipped", "wake_on_error_off", now); continue; }
-        const gate = this.reopenGate(now);
+        if (snap.status === "error" && watchOnly && !rebootResume && !s.wakeOnError) { for (const x of live) this.setAct(x.id, "skipped", "wake_on_error_off", now); continue; }
+        const gate = this.reopenGate(now, rebootResume);
         if (gate) {
           if (tooLong) {
             for (const x of live) this.setAct(x.id, "stale", gate, now);
@@ -632,7 +640,13 @@ export class Sentinel {
           for (const x of live) this.setAct(x.id, "sent", reopen ? "reopened" : null, now);
         });
         this.audit.line({ event: reopen ? "wake.reopened" : "wake.sent", agent, actions: live.map((x) => x.dedupe) });
-        if (reopen) this.notify(`reopened:${agent}:${live[0].id}`, agent, "owner", 1, "Sentinel: agent reopened",
+        if (live[0].cls === "resume_reboot") {
+          const req = live[0].ref ?? "?";
+          this.audit.line({ event: "steward.resume_after_reboot", phase: "sent", agent, req, reopened: reopen, status: snap.status });
+          this.notify(`rebootresumed:${agent}:${live[0].id}`, agent, "owner", 1, `Box rebooted (requested ${req8(req)}); lead ${shortId(agent)} resumed`,
+            `Box rebooted (requested ${req8(req)}); lead ${shortId(agent)} resumed`,
+            `The box rebooted after runner request ${req}. Sentinel ${reopen ? `reopened the ${snap.status} lead ${agent}` : `sent lead ${agent}`} the steward resume command (once per boot; setting stewardResumeAfterTriggeredReboot).`, now);
+        } else if (reopen) this.notify(`reopened:${agent}:${live[0].id}`, agent, "owner", 1, "Sentinel: agent reopened",
           `Sentinel reopened agent ${shortId(agent)} (it was in error) to deliver a wake`, `Agent ${agent} was in error; Sentinel sent it a wake, which restarts its session (reopen cap ${s.maxReopensPerHour}/h).`, now);
         if (reopen) out.reopened++; else out.wakes++;
         continue;
@@ -863,6 +877,8 @@ export function bgLostPrompt(items: BgItem[], restart: boolean): string {
   return `[sentinel] Background task(s) you started were still running when ${restart ? "the Paseo daemon restarted" : "your session ended"}, so they were killed and you were not told:\n\n` +
     `${fence("background tasks", bgLines(items))}\n\nCheck whether their work finished (outputs, status files). Re-run what is needed, in the background, or report what is lost.`;
 }
+
+const isResumeCls = (cls: string) => cls === "resume" || cls === "resume_reboot";
 
 export function mergePrompts(texts: string[]): string {
   const shown = texts.slice(0, 5);
